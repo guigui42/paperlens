@@ -11,3 +11,4 @@ coverage.out
 /paperlens
 .impeccable
 __pycache__
+internal/copilotbundle/zcopilot*

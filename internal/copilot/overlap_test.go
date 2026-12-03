@@ -112,7 +112,7 @@ func TestPinnedRuntimeOverlapCleanup(t *testing.T) {
 	}
 	// One root keeps the extracted CLI package warm, as in production.
 	root := t.TempDir()
-	a := &Agent{Path: path, Root: root, Model: "gpt-5.4"}
+	a := &Agent{Path: path, Root: root, Model: "gpt-5.4", Spawned: true}
 	if err := a.Prepare(); err != nil {
 		t.Fatal(err)
 	}

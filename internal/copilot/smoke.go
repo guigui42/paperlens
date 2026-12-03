@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"time"
 
-	sdk "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/rpc"
 	"github.com/guigui42/paperlens/internal/paperless"
 	"github.com/guigui42/paperlens/internal/search"
+	sdk "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 type smokeTools struct{}
@@ -28,10 +28,11 @@ func (smokeTools) Excerpt(context.Context, int) (search.Evidence, error) {
 	return search.Evidence{}, errors.New("no smoke-test documents")
 }
 
-// Smoke checks the pinned runtime without credentials or a model request.
+// Smoke checks the bundled (or overridden) runtime without credentials or a
+// model request, in its own root so a running server's state is untouched.
 func Smoke(ctx context.Context, path string) (err error) {
-	if !filepath.IsAbs(path) {
-		return errors.New("absolute COPILOT_CLI_PATH required")
+	if path != "" && !filepath.IsAbs(path) {
+		return errors.New("absolute COPILOT_CLI_PATH required when set")
 	}
 	parent := os.Getenv("PAPERLENS_RUNTIME_DIR")
 	if parent != "" {
@@ -46,26 +47,38 @@ func Smoke(ctx context.Context, path string) (err error) {
 	if err != nil {
 		return err
 	}
-	a := Agent{Path: path, Root: root}
-	client := a.client(root)
+	a := &Agent{Path: path, Root: root}
+	if err = a.Prepare(); err != nil {
+		return err
+	}
+	id := sessionID()
+	dir := filepath.Join(root, "search-smoke")
+	var client *sdk.Client
 	var session *sdk.Session
 	defer func() {
-		var target cleanupSession
-		var id string
-		if session != nil {
-			target, id = session, session.SessionID
+		if client != nil {
+			var target cleanupSession
+			if session != nil {
+				target = session
+			}
+			err = errors.Join(err, a.cleanupSession(ctx.Err() != nil, dir, filepath.Join(dir, "session-state", id), target, 10*time.Second))
 		}
-		err = errors.Join(err, a.cleanupRuntime(ctx.Err() != nil, root, id, target, client, 30*time.Second))
+		err = errors.Join(err, a.Close(), os.RemoveAll(root))
 	}()
-	if err = client.Start(ctx); err != nil {
-		return fmt.Errorf("cannot start credential-free CLI smoke runtime: %w", err)
+	if err = os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	if client, err = a.Start(ctx); err != nil {
+		return fmt.Errorf("cannot start credential-free smoke runtime: %w", err)
 	}
 	if _, err = client.Ping(ctx, "synthetic runtime check"); err != nil {
 		return errors.New("runtime protocol handshake failed")
 	}
-	session, err = client.CreateSession(ctx, sessionConfig(ctx, root, "gpt-5.4", smokeTools{}))
+	config := sessionConfig(ctx, dir, "gpt-5.4", smokeTools{})
+	config.SessionID = id
+	session, err = client.CreateSession(ctx, config)
 	if err != nil {
-		return errors.New("restricted session creation failed")
+		return fmt.Errorf("restricted session creation failed: %w", err)
 	}
 	if err = verifyToolSurface(ctx, session); err != nil {
 		return err

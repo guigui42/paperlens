@@ -119,8 +119,8 @@ func Load() (Config, error) {
 	if c.PaperlessToken == "" {
 		return c, errors.New("PAPERLESS_TOKEN or PAPERLESS_TOKEN_FILE is required for a dedicated integration account")
 	}
-	if c.AI && (c.CopilotToken == "" || !filepath.IsAbs(c.CLIPath)) {
-		return c, errors.New("AI requires COPILOT_GITHUB_TOKEN[_FILE] and an absolute COPILOT_CLI_PATH; use PAPERLENS_AI=false for keyword-only mode")
+	if c.AI && (c.CopilotToken == "" || (c.CLIPath != "" && !filepath.IsAbs(c.CLIPath))) {
+		return c, errors.New("AI requires COPILOT_GITHUB_TOKEN[_FILE]; COPILOT_CLI_PATH, if set, must be absolute; use PAPERLENS_AI=false for keyword-only mode")
 	}
 	if raw := os.Getenv("PAPERLENS_UPLOAD_TYPES"); raw != "" {
 		for _, t := range strings.Split(raw, ",") {

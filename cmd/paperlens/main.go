@@ -15,6 +15,7 @@ import (
 
 	"github.com/guigui42/paperlens/internal/config"
 	"github.com/guigui42/paperlens/internal/copilot"
+	_ "github.com/guigui42/paperlens/internal/copilotbundle"
 	"github.com/guigui42/paperlens/internal/demo"
 	"github.com/guigui42/paperlens/internal/paperless"
 	"github.com/guigui42/paperlens/internal/search"

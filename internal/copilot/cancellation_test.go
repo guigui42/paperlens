@@ -15,12 +15,12 @@ func TestPinnedRuntimeCancellationCleanup(t *testing.T) {
 	if path == "" {
 		t.Skip("set PAPERLENS_TEST_CLI for credential-free runtime cancellation checks")
 	}
-	a := &Agent{Path: path, Root: t.TempDir()}
+	a := &Agent{Path: path, Root: t.TempDir(), Spawned: true}
 	dir, err := os.MkdirTemp(a.Root, "search-cancel-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := a.client(dir)
+	client := a.spawnedClient(dir)
 	defer client.Stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

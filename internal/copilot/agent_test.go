@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	sdk "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/rpc"
 	"github.com/guigui42/paperlens/internal/paperless"
 	"github.com/guigui42/paperlens/internal/search"
+	sdk "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 type emptyTools struct{}
@@ -28,22 +28,24 @@ func (emptyTools) Excerpt(context.Context, int) (search.Evidence, error) {
 
 func TestPolicyDefaults(t *testing.T) {
 	c := sessionConfig(context.Background(), t.TempDir(), "gpt-5.4", emptyTools{})
-	if len(c.AvailableTools) != 3 || *c.EnableConfigDiscovery || *c.EnableSkills || *c.EnableFileHooks || *c.EnableSessionStore || *c.InfiniteSessions.Enabled || c.OnUserInputRequest != nil || c.PermissionMode != rpc.PermissionModeManual {
+	if len(c.Tools.AvailableTools) != 3 || *c.EnableConfigDiscovery || *c.Skills.Enabled || *c.Hooks.EnableRepositoryHooks || *c.Hooks.EnableHostHooks ||
+		*c.State.EnableCrossSessionStore || *c.State.InfiniteSessions.Enabled || *c.GitHub.TelemetryEnabled || c.Interaction.OnUserInputRequest != nil ||
+		c.Permissions.Mode != rpc.PermissionModeManual {
 		t.Fatal("unsafe session options")
 	}
 	for _, name := range []string{"shell", "view", "web_fetch", "task", "mcp:github", "memory", "ask_user"} {
-		out, err := c.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{ToolName: name}, sdk.HookInvocation{})
+		out, err := c.Hooks.Handlers.OnPreToolUse(sdk.PreToolUseHookInput{ToolName: name}, sdk.HookInvocation{})
 		if err != nil || out.PermissionDecision != "deny" {
 			t.Fatal("tool escaped allowlist", name)
 		}
 	}
 	for _, name := range []string{"lookup_metadata", "search_documents", "read_document_excerpts"} {
-		out, err := c.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{ToolName: name}, sdk.HookInvocation{})
+		out, err := c.Hooks.Handlers.OnPreToolUse(sdk.PreToolUseHookInput{ToolName: name}, sdk.HookInvocation{})
 		if err != nil || out.PermissionDecision != "allow" {
 			t.Fatal(name)
 		}
 	}
-	decision, err := c.OnPermissionRequest(nil, sdk.PermissionInvocation{})
+	decision, err := c.Permissions.OnRequest(nil, sdk.PermissionInvocation{})
 	if err != nil || string(decision.Kind()) != "denied-by-rules" {
 		t.Fatal(decision, err)
 	}
@@ -73,7 +75,7 @@ func TestPinnedRuntimeLifecycle(t *testing.T) {
 		t.Skip("set PAPERLENS_TEST_CLI to the checksum-verified v1.0.109 release executable")
 	}
 	root := t.TempDir()
-	a := Agent{Path: path, Root: root}
+	a := Agent{Path: path, Root: root, Spawned: true}
 	if err := a.Prepare(); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +84,7 @@ func TestPinnedRuntimeLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := a.client(dir)
+	client := a.spawnedClient(dir)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err = client.Start(ctx); err != nil {
