@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -12,16 +11,19 @@ import (
 
 const runtimeLockName = ".paperlens-runtime.lock"
 
-// pkgCacheName holds only the CLI's own unpacked, version-pinned package
-// (COPILOT_PKG_CACHE_HOME). Sessions, credentials and transcripts stay in
-// per-search directories that are deleted after every search.
+// homeName is the shared runtime's home under the runtime root. Only the
+// extracted bundle and the runtime's own caches (cache) survive a restart;
+// everything else in it, such as HOME caches and config, is removed.
+const homeName = "home"
+
+// pkgCacheName is the v0.5.0 CLI package cache, removed on upgrade.
 const pkgCacheName = "pkg-cache"
 
 // Prepare exclusively owns the dedicated runtime root before removing orphan
-// state. It also works without a CLI path for keyword-only startup cleanup.
+// state. It works without a runtime for keyword-only startup cleanup.
 func (a *Agent) Prepare() error {
 	if !filepath.IsAbs(a.Root) || (a.Path != "" && !filepath.IsAbs(a.Path)) {
-		return errors.New("absolute CLI and dedicated runtime paths required")
+		return errors.New("absolute runtime paths required")
 	}
 	if a.owner != nil {
 		return errors.New("runtime root is already owned by this agent")
@@ -44,15 +46,20 @@ func (a *Agent) Prepare() error {
 	entries, err := os.ReadDir(a.Root)
 	if err == nil {
 		for _, entry := range entries {
-			if entry.Name() == runtimeLockName || (entry.Name() == pkgCacheName && entry.IsDir()) {
+			name := entry.Name()
+			switch {
+			case name == runtimeLockName:
 				continue
-			}
-			if !strings.HasPrefix(entry.Name(), "search-") {
+			case name == homeName && entry.IsDir():
+				err = sweepHome(filepath.Join(a.Root, homeName))
+			case strings.HasPrefix(name, "search-") || (name == pkgCacheName && entry.IsDir()):
+				if os.RemoveAll(filepath.Join(a.Root, name)) != nil {
+					err = errors.New("cannot clean previous Copilot runtime state")
+				}
+			default:
 				err = errors.New("runtime directory contains non-Paperlens files; choose an empty dedicated directory")
-				break
 			}
-			if removeErr := os.RemoveAll(filepath.Join(a.Root, entry.Name())); removeErr != nil {
-				err = errors.New("cannot clean previous Copilot runtime state")
+			if err != nil {
 				break
 			}
 		}
@@ -63,30 +70,39 @@ func (a *Agent) Prepare() error {
 	return nil
 }
 
-// Warm unpacks the pinned CLI package into the shared cache once, so searches
-// do not each unpack it into their throwaway home.
-func (a *Agent) Warm(ctx context.Context) error {
-	if a.owner == nil || !filepath.IsAbs(a.Path) {
-		return errors.New("prepared runtime and absolute CLI path required")
-	}
-	dir, err := os.MkdirTemp(a.Root, "search-warm-")
+// sweepHome removes everything in the shared home except its cache.
+func sweepHome(home string) error {
+	entries, err := os.ReadDir(home)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
-	cmd := exec.CommandContext(ctx, a.Path, "--version")
-	cmd.Env = a.env(dir)
-	cmd.Dir = dir
-	return cmd.Run()
+	for _, entry := range entries {
+		if entry.Name() == "cache" && entry.IsDir() {
+			continue
+		}
+		if os.RemoveAll(filepath.Join(home, entry.Name())) != nil {
+			return errors.New("cannot clean previous Copilot runtime state")
+		}
+	}
+	return nil
 }
 
-// Close releases runtime ownership after all sessions have finished. The lock
-// file remains in place so competing processes always lock the same inode.
+// Warm loads the shared runtime at boot, extracting the bundle on first use,
+// so the first search does not pay for it.
+func (a *Agent) Warm(ctx context.Context) error {
+	_, err := a.Start(ctx)
+	return err
+}
+
+// Close stops the shared runtime and releases runtime ownership after all
+// sessions have finished. The lock file remains in place so competing
+// processes always lock the same inode.
 func (a *Agent) Close() error {
+	stopErr := a.Stop()
 	if a.owner == nil {
-		return nil
+		return stopErr
 	}
 	file := a.owner
 	a.owner = nil
-	return errors.Join(syscall.Flock(int(file.Fd()), syscall.LOCK_UN), file.Close())
+	return errors.Join(stopErr, syscall.Flock(int(file.Fd()), syscall.LOCK_UN), file.Close())
 }

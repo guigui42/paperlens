@@ -28,23 +28,24 @@ public record. Hosted relevance evaluations use only the synthetic archive.
   emulation. Actual vendored HTMX 4 and Alpine CSP run under the application's
   CSP. Checks include keyboard search, theme, filters, cancellation, errors,
   empty/excluded results, preview/download and upload outcomes.
-- The current checksum-verified CLI release v1.0.109 works with Go SDK v1.0.31 for
-  start/ping, restricted-session creation, actual runtime tool-list inspection,
-  application-tool invocation, forbidden-tool rejection, disconnect, explicit
-  session deletion, process stop and directory cleanup.
-  Only the three application tools are offered. No inference credential was
-  supplied to this lifecycle check.
+- Go SDK 2.0.6 with its bundled runtime 1.0.119, loaded in-process, works for
+  runtime start, status, restricted-session creation, actual runtime tool-list
+  inspection, application-tool invocation, forbidden-tool rejection, cancelled
+  and normal disconnect, and verified removal of each session's directory,
+  with several sessions on one runtime and the runtime still answering after
+  each. Only the three application tools are offered. No inference credential
+  was supplied to these lifecycle checks. Hangs in disconnect and liveness
+  pings are bounded on the wall clock and end the process.
 
-The current pair is the latest stable SDK/CLI release checked on 2026-11-10.
-[SDK v1.0.31's runtime dependency](https://github.com/github/copilot-sdk/blob/v1.0.31/nodejs/package.json)
-explicitly names CLI 1.0.109. Session creation now requests manual permission mode
-and refuses inference unless the runtime confirms that mode. Restricted tool
-enumeration, allowed/forbidden tool execution, cancellation, process shutdown and
-local-state cleanup were rechecked with the new pair. Runtime process-file
-logging is explicitly disabled in addition to the existing telemetry controls.
+The SDK 2.0.6 bundle pin comes from
+[its `copilotCliVersion`](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/nodejs/package.json).
+Session creation still requests manual permission mode and refuses inference
+unless the runtime confirms that mode. Earlier releases used SDK 1.0.31 with a
+separately installed CLI 1.0.109 in one process per search; the sections below
+that name CLI 1.0.109 record results from that pairing.
 
 The initial deterministic race-test coverage was 89.3% for the Paperless integration and
-85.9% for search. Web handlers are 76.1%; configuration is 90.9%. CLI-dependent
+85.9% for search. Web handlers are 76.1%; configuration is 90.9%. Runtime-dependent
 checks run separately from the ordinary test suite, so ordinary SDK-adapter
 coverage is not a claim that the credential-dependent inference path was tested.
 
@@ -54,14 +55,50 @@ coverage is not a claim that the credential-dependent inference path was tested.
 track the Go/race/vet/lint/evaluation/browser job and the Linux amd64 container
 job. Select the run whose head commit matches the revision under review rather
 than treating a historical run as evidence for newer code. The container job
-builds the image, checks UID 10001, uses a read-only root,
-checks the pinned CLI, runs the restricted SDK smoke command, checks health and
-readiness, and verifies that the per-search runtime directory is empty afterward.
+builds the image, checks UID 10001, uses a read-only root, runs the restricted
+SDK smoke command and checks its runtime version, checks health and readiness,
+verifies that no search directory remains, and runs the shared-runtime tests
+against the bundled runtime in the build stage.
 
 The first container runs exposed two real packaging constraints, both fixed:
-the CLI needs a writable isolated home, and its extracted native addon cannot
+the runtime needs a writable home, and its extracted native library cannot
 load from a `noexec` tmpfs. The final configuration gives the runtime a dedicated
 `exec` tmpfs while upload temporary storage remains on a separate `noexec` mount.
+
+## Shared in-process runtime (SDK v2)
+
+Before moving to one shared runtime, v0.5.0 (one CLI process per search) was
+compared with SDK 2.0.6 sharing one in-process runtime (each search a session)
+and SDK 2.0.6 with one runtime process per search. Each ran in the production
+container shape (read-only root, UID 10001, `/runtime` exec tmpfs, 2 GiB, 256
+pids) on Docker Desktop linux/arm64, through `cmd/bench` on the synthetic demo
+archive with real inference (`gpt-6-luna`, low effort), interleaved, 20
+searches per run, two runs each, sequential and 2 concurrent.
+
+| | v0.5.0 | Shared runtime | Process per search, SDK 2 |
+|---|---|---|---|
+| Ranked and correct | 79/80 | 80/80 | 80/80 |
+| p50 / p95, sequential | 7.2 s / 9.0-10.7 s | 2.9 s / 4.7 s | 5.2-5.6 s / 7.0-7.4 s |
+| p50 / p95, 2 concurrent | 7.2-7.7 s / 9.0-10.1 s | 2.8-3.3 s / 3.8-5.8 s | 5.1 s / 5.8-6.9 s |
+| Session setup / cleanup (p50) | 0.8 s / 0.9 s | 25 ms / 9 ms | 0.8 s / 18 ms |
+| Memory peak, 2 concurrent | 575 MiB | 517-537 MiB | 627-643 MiB |
+| Memory at rest after the run | 275 MiB | 450-505 MiB | 485-546 MiB |
+| pids peak, 2 concurrent | 105 | 45 | 66 |
+
+A 200-search soak on the shared runtime, two concurrent with every seventh
+search cancelled mid-request, ranked 171 of 171 completed searches correctly,
+left no session directories, and kept memory, file descriptors and threads at
+the level of 20-search runs. AI credits per search were the same for all three
+(about 0.011). Not covered: a native runtime crash, which by design ends the
+process; Linux amd64 hosts; and private archives.
+
+Reproduce with the benchmark image (it embeds the runtime and needs a Copilot
+token in the environment; queries are synthetic):
+
+```sh
+docker build --target bench -t paperlens-bench:v2 .
+COPILOT_GITHUB_TOKEN=... scripts/bench-runtime.sh ./bench 2 "paperlens-bench:v2:shared" "-rounds 2 -c 2"
+```
 
 ## Synthetic relevance result
 
@@ -225,15 +262,15 @@ cleanup, shutdown admission rejection, and full-page non-HTMX upload navigation.
 
 ## Reproducible runtime check
 
-The SDK's pinned metadata names CLI release `v1.0.109`. The verified macOS and
-Linux artifacts report `1.0.109` with isolated homes. An initial historical check
-without isolation resolved an ambient cached runtime instead, which is why the
-application supplies its own home, configuration, work and cache directories.
-Release artifacts are also pinned by SHA-256.
+The SDK 2.0.6 bundler pins runtime 1.0.119 and verifies the downloaded release
+against its `SHA256SUMS.txt`; the Docker build then compares the generated
+bundle file with the committed pin. The shared-runtime tests need the bundled
+runtime, so run them in the build stage:
 
 ```sh
-PAPERLENS_TEST_CLI=/absolute/path/to/pinned/copilot \
-  go test -v ./internal/copilot -run TestPinnedRuntimeLifecycle -count=1
+docker build --target build -t paperlens-build .
+docker run --rm -e PAPERLENS_TEST_RUNTIME=1 paperlens-build \
+  go test -count=1 -run SharedRuntime ./internal/copilot
 ```
 
 The browser installer stalled after downloading Chromium in this environment.

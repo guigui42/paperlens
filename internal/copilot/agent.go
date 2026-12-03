@@ -4,6 +4,8 @@ package copilot
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,21 +20,36 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	sdk "github.com/github/copilot-sdk/go"
-	"github.com/github/copilot-sdk/go/rpc"
 	"github.com/guigui42/paperlens/internal/paperless"
 	"github.com/guigui42/paperlens/internal/search"
+	sdk "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
-// Agent implements the application-owned tool surface using a pinned CLI.
+// Agent implements the application-owned tool surface on one shared
+// in-process runtime: each search is a session on it, with a private
+// directory removed afterwards. Path optionally overrides the bundled runtime.
 // Effort is a reasoning effort level; empty leaves the model default.
 type Agent struct {
 	Path, Token, Model, Root, Effort string
-	unhealthy                        atomic.Bool
-	owner                            *os.File
-	mu                               sync.Mutex
-	model                            *modelEntry
-	effortWarning                    sync.Once
+	// CacheHome is where the bundled runtime is extracted; empty uses the
+	// runtime's own home. runtime-check points it at the server's copy.
+	CacheHome string
+	// Fatal is called once, on its own goroutine, when the shared runtime can
+	// no longer be trusted. The process should drain and exit non-zero so the
+	// container is restarted.
+	Fatal         func(reason string)
+	unhealthy     atomic.Bool
+	fatalOnce     sync.Once
+	owner         *os.File
+	mu            sync.Mutex
+	model         *modelEntry
+	effortWarning sync.Once
+	lockOnce      sync.Once
+	sharedLock    chan struct{}
+	shared        *sdk.Client
+	stopWatch     chan struct{}
+	watchDone     chan struct{}
 }
 
 // modelTTL bounds how long a listed model is reused. The cache is capability
@@ -45,7 +62,7 @@ type modelEntry struct {
 	listed  time.Time
 }
 
-func selectModel(models []sdk.ModelInfo, id string) (modelEntry, bool) {
+func selectModel(models []sdk.Model, id string) (modelEntry, bool) {
 	for _, model := range models {
 		if model.ID == id && (model.Policy == nil || model.Policy.State != "disabled") {
 			return modelEntry{efforts: model.SupportedReasoningEfforts}, true
@@ -91,20 +108,14 @@ func (a *Agent) effortFor(entry modelEntry) string {
 	return ""
 }
 
-func (a *Agent) env(dir string) []string {
-	return []string{
-		"HOME=" + dir, "XDG_CONFIG_HOME=" + dir, "XDG_CACHE_HOME=" + dir,
-		"TMPDIR=" + dir, "PATH=/usr/bin:/bin", "COPILOT_GITHUB_TELEMETRY_DISABLED=true",
-		"COPILOT_RUNTIME_PROCESS_FILE_LOGGING=0", "COPILOT_PKG_CACHE_HOME=" + filepath.Join(a.Root, pkgCacheName),
+// sessionID is chosen by Paperlens before creation, so a failed or abandoned
+// create still has a known state path to remove and check.
+func sessionID() string {
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
 	}
-}
-
-func (a *Agent) client(dir string) *sdk.Client {
-	return sdk.NewClient(&sdk.ClientOptions{
-		Connection: sdk.StdioConnection{Path: a.Path, Env: a.env(dir)},
-		Mode:       sdk.ModeEmpty, BaseDirectory: dir, WorkingDirectory: dir,
-		GitHubToken: a.Token, UseLoggedInUser: sdk.Bool(false), LogLevel: "none",
-	})
+	return "paperlens-" + hex.EncodeToString(b)
 }
 
 type excerptResult struct {
@@ -188,7 +199,7 @@ func acronyms(query string) []string {
 	return out
 }
 
-func sessionConfig(ctx context.Context, dir, model string, t search.Tools) *sdk.SessionConfig {
+func sessionConfig(ctx context.Context, dir, model string, t search.Tools) *sdk.CreateSessionOptions {
 	limits := t.Limits()
 	tools := []sdk.Tool{
 		sdk.DefineTool("lookup_metadata", "Read allowed metadata vocabulary. Explicit user filters are enforced server-side.",
@@ -206,28 +217,36 @@ func sessionConfig(ctx context.Context, dir, model string, t search.Tools) *sdk.
 				return readExcerpts(ctx, t, p.IDs)
 			}),
 	}
-	return &sdk.SessionConfig{
+	return &sdk.CreateSessionOptions{
 		ClientName: "paperlens", Model: model, WorkingDirectory: dir, ConfigDirectory: dir,
-		PermissionMode: rpc.PermissionModeManual,
-		Tools:          tools, AvailableTools: []string{"custom:lookup_metadata", "custom:search_documents", "custom:read_document_excerpts"},
-		EnableConfigDiscovery: sdk.Bool(false), EnableSkills: sdk.Bool(false), EnableFileHooks: sdk.Bool(false),
-		EnableHostGitOperations: sdk.Bool(false), EnableSessionStore: sdk.Bool(false),
-		EnableOnDemandInstructionDiscovery: sdk.Bool(false), SkipCustomInstructions: sdk.Bool(true),
-		EnableSessionTelemetry: sdk.Bool(false), SkipEmbeddingRetrieval: sdk.Bool(true),
-		InfiniteSessions: &sdk.InfiniteSessionConfig{Enabled: sdk.Bool(false)},
-		LargeOutput:      &sdk.LargeToolOutputConfig{Enabled: sdk.Bool(false)},
-		ToolSearch:       &sdk.ToolSearchConfig{Enabled: sdk.Bool(false)}, Memory: &sdk.MemoryConfiguration{Enabled: false},
-		OnPermissionRequest: func(sdk.PermissionRequest, sdk.PermissionInvocation) (rpc.PermissionDecision, error) {
-			return &rpc.PermissionDecisionDeniedByRules{Rules: []rpc.PermissionRule{}}, nil
+		EnableConfigDiscovery: sdk.Bool(false),
+		Permissions: sdk.SessionPermissionOptions{
+			Mode: rpc.PermissionModeManual,
+			OnRequest: func(sdk.PermissionRequest, sdk.PermissionInvocation) (rpc.PermissionDecision, error) {
+				return &rpc.PermissionDecisionDeniedByRules{Rules: []rpc.PermissionRule{}}, nil
+			},
 		},
-		Hooks: &sdk.SessionHooks{OnPreToolUse: func(in sdk.PreToolUseHookInput, _ sdk.HookInvocation) (*sdk.PreToolUseHookOutput, error) {
-			switch in.ToolName {
-			case "lookup_metadata", "search_documents", "read_document_excerpts":
-				return &sdk.PreToolUseHookOutput{PermissionDecision: "allow"}, nil
-			default:
-				return &sdk.PreToolUseHookOutput{PermissionDecision: "deny", PermissionDecisionReason: "Only Paperlens retrieval tools are allowed."}, nil
-			}
-		}},
+		Tools: sdk.SessionToolOptions{
+			Definitions: tools, AvailableTools: []string{"custom:lookup_metadata", "custom:search_documents", "custom:read_document_excerpts"},
+			LargeOutput: &sdk.LargeToolOutputConfig{Enabled: sdk.Bool(false)}, Search: &sdk.ToolSearchConfig{Enabled: sdk.Bool(false)},
+		},
+		Skills: sdk.SessionSkillOptions{Enabled: sdk.Bool(false)},
+		Hooks: sdk.SessionHookOptions{EnableRepositoryHooks: sdk.Bool(false), EnableHostHooks: sdk.Bool(false),
+			Handlers: &sdk.SessionHooks{OnPreToolUse: func(in sdk.PreToolUseHookInput, _ sdk.HookInvocation) (*sdk.PreToolUseHookOutput, error) {
+				switch in.ToolName {
+				case "lookup_metadata", "search_documents", "read_document_excerpts":
+					return &sdk.PreToolUseHookOutput{PermissionDecision: "allow"}, nil
+				default:
+					return &sdk.PreToolUseHookOutput{PermissionDecision: "deny", PermissionDecisionReason: "Only Paperlens retrieval tools are allowed."}, nil
+				}
+			}}},
+		Git:          sdk.SessionGitOptions{EnableHostGitOperations: sdk.Bool(false)},
+		Instructions: sdk.CreateSessionInstructionOptions{OnDemandDiscovery: sdk.Bool(false), SkipCustomInstructions: sdk.Bool(true)},
+		GitHub:       sdk.SessionGitHubOptions{TelemetryEnabled: sdk.Bool(false)},
+		State: sdk.SessionStateOptions{
+			EnableCrossSessionStore: sdk.Bool(false), SkipEmbeddingRetrieval: sdk.Bool(true),
+			InfiniteSessions: &sdk.InfiniteSessionConfig{Enabled: sdk.Bool(false)}, Memory: &sdk.MemoryConfiguration{Enabled: false},
+		},
 		SystemMessage: &sdk.SystemMessageConfig{Mode: "replace", Content: systemPrompt},
 	}
 }
@@ -269,11 +288,11 @@ func (t *timing) log(model string, overlap, ranked bool, err error) {
 		"prompt_chars", t.promptChars, "model_calls", t.modelCalls, "tool_calls", t.toolCalls, "input_tokens", t.inputTokens, "output_tokens", t.outputTokens, "reasoning_tokens", t.reasoning)
 }
 
-// run is one started private runtime. It owns its temp directory and CLI
-// process until release, which happens exactly once.
+// run is one search's claim on the shared runtime. It owns its directory and
+// session ID until release, which happens exactly once.
 type run struct {
 	a       *Agent
-	dir     string
+	dir, id string
 	client  *sdk.Client
 	entry   modelEntry
 	overlap bool
@@ -281,7 +300,7 @@ type run struct {
 	stats   timing
 }
 
-// Rank starts a private runtime, verifies model availability, and deletes local state.
+// Rank claims the runtime, verifies model availability, and deletes local state.
 func (a *Agent) Rank(ctx context.Context, query string, t search.Tools) (search.Ranking, error) {
 	r, err := a.begin(ctx, false)
 	if err != nil {
@@ -290,8 +309,9 @@ func (a *Agent) Rank(ctx context.Context, query string, t search.Tools) (search.
 	return r.Rank(ctx, query, t)
 }
 
-// Begin starts a private runtime and verifies model availability before the
-// search request exists, so start-up can overlap the original Paperless query.
+// Begin claims the runtime and verifies model availability before the search
+// request exists, so the first search's runtime load and model listing can
+// overlap the original Paperless query.
 func (a *Agent) Begin(ctx context.Context) (search.Run, error) {
 	r, err := a.begin(ctx, true)
 	if err != nil {
@@ -304,10 +324,10 @@ func (a *Agent) begin(ctx context.Context, overlap bool) (r *run, err error) {
 	if a.unhealthy.Load() {
 		return nil, search.ErrAIDisabled
 	}
-	r = &run{a: a, overlap: overlap}
+	r = &run{a: a, overlap: overlap, id: sessionID()}
 	defer func() {
 		if err != nil {
-			if r.client != nil {
+			if r.dir != "" {
 				if cleanErr := r.release(ctx.Err() != nil, nil); cleanErr != nil {
 					err = cleanErr
 				}
@@ -317,11 +337,11 @@ func (a *Agent) begin(ctx context.Context, overlap bool) (r *run, err error) {
 		}
 	}()
 	if r.dir, err = os.MkdirTemp(a.Root, "search-"); err != nil {
+		r.dir = ""
 		return r, search.ErrAIRuntime
 	}
-	r.client = a.client(r.dir)
 	mark := time.Now()
-	if err = r.client.Start(ctx); err != nil {
+	if r.client, err = a.Start(ctx); err != nil {
 		return r, search.ErrAIRuntime
 	}
 	r.stats.start = time.Since(mark)
@@ -342,22 +362,21 @@ func (a *Agent) begin(ctx context.Context, overlap bool) (r *run, err error) {
 	return r, nil
 }
 
-// release tears the runtime down with the same fail-closed checks as always.
+// release ends the search's session and verifies its state is gone.
 func (r *run) release(cancelled bool, session *sdk.Session) error {
 	var target cleanupSession
-	var id string
 	if session != nil {
-		target, id = session, session.SessionID
+		target = session
 	}
 	mark := time.Now()
-	err := r.a.cleanupRuntime(cancelled, r.dir, id, target, r.client, 30*time.Second)
+	err := r.a.cleanupSession(cancelled, r.dir, filepath.Join(r.dir, "session-state", r.id), target, teardownTimeout)
 	r.stats.mu.Lock()
 	r.stats.done = time.Since(mark)
 	r.stats.mu.Unlock()
 	return err
 }
 
-// Close releases a runtime that was never ranked; after Rank it does nothing.
+// Close releases a claim that was never ranked; after Rank it does nothing.
 func (r *run) Close() (err error) {
 	if !r.claimed.CompareAndSwap(false, true) {
 		return nil
@@ -367,7 +386,7 @@ func (r *run) Close() (err error) {
 	return err
 }
 
-// Rank runs one restricted session and always releases the runtime.
+// Rank runs one restricted session and always releases it.
 func (r *run) Rank(ctx context.Context, query string, t search.Tools) (ranking search.Ranking, err error) {
 	if !r.claimed.CompareAndSwap(false, true) {
 		return ranking, search.ErrAIRuntime
@@ -380,8 +399,8 @@ func (r *run) Rank(ctx context.Context, query string, t search.Tools) (ranking s
 			err = cleanErr
 		}
 	}()
-	// An overlapped runtime may have started before another search latched
-	// the fail-closed state; never open a session after it.
+	// An overlapped claim may predate another search latching the fail-closed
+	// state; never open a session after it.
 	if a.unhealthy.Load() {
 		return ranking, search.ErrAIDisabled
 	}
@@ -392,7 +411,8 @@ func (r *run) Rank(ctx context.Context, query string, t search.Tools) (ranking s
 	st.promptChars = len(prompt)
 	mark := time.Now()
 	config := sessionConfig(ctx, r.dir, a.Model, t)
-	config.ReasoningEffort = a.effortFor(r.entry)
+	config.SessionID = r.id
+	config.Inference.ReasoningEffort = a.effortFor(r.entry)
 	session, err = r.client.CreateSession(ctx, config)
 	if err != nil {
 		a.forgetModel()

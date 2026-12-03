@@ -15,6 +15,7 @@ import (
 
 	"github.com/guigui42/paperlens/internal/config"
 	"github.com/guigui42/paperlens/internal/copilot"
+	_ "github.com/guigui42/paperlens/internal/copilotbundle"
 	"github.com/guigui42/paperlens/internal/demo"
 	"github.com/guigui42/paperlens/internal/evaluation"
 	"github.com/guigui42/paperlens/internal/paperless"
@@ -93,8 +94,8 @@ func main() {
 		if *private == "" && !c.Demo {
 			fail("live synthetic evaluation requires PAPERLENS_DEMO=true; use -private for the real archive")
 		}
-		if c.CopilotToken == "" || !filepath.IsAbs(c.CLIPath) {
-			fail("live evaluation requires COPILOT_GITHUB_TOKEN[_FILE] and absolute COPILOT_CLI_PATH")
+		if c.CopilotToken == "" || (c.CLIPath != "" && !filepath.IsAbs(c.CLIPath)) {
+			fail("live evaluation requires COPILOT_GITHUB_TOKEN[_FILE]; COPILOT_CLI_PATH, if set, must be absolute")
 		}
 		a := &copilot.Agent{Path: c.CLIPath, Token: c.CopilotToken, Root: c.RuntimeDir, Model: c.Model, Effort: c.ReasoningEffort}
 		if err := a.Prepare(); err != nil {

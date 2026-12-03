@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	sdk "github.com/github/copilot-sdk/go"
 	"github.com/guigui42/paperlens/internal/demo"
 	"github.com/guigui42/paperlens/internal/paperless"
 	"github.com/guigui42/paperlens/internal/search"
+	sdk "github.com/microsoft/copilot-sdk/go/v2"
 )
 
 type rankFunc func(context.Context, string, search.Tools) (search.Ranking, error)
@@ -60,10 +60,10 @@ func TestReadExcerptsBatchSemantics(t *testing.T) {
 
 func TestModelCacheAndEffort(t *testing.T) {
 	disabled := &sdk.ModelPolicy{State: "disabled"}
-	if _, ok := selectModel([]sdk.ModelInfo{{ID: "m", Policy: disabled}}, "m"); ok {
+	if _, ok := selectModel([]sdk.Model{{ID: "m", Policy: disabled}}, "m"); ok {
 		t.Fatal("disabled model selected")
 	}
-	entry, ok := selectModel([]sdk.ModelInfo{{ID: "other"}, {ID: "m", SupportedReasoningEfforts: []string{"low", "high"}}}, "m")
+	entry, ok := selectModel([]sdk.Model{{ID: "other"}, {ID: "m", SupportedReasoningEfforts: []string{"low", "high"}}}, "m")
 	if !ok {
 		t.Fatal("model not selected")
 	}

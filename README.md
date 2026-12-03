@@ -139,7 +139,7 @@ verify that the identity has access to Copilot and the chosen model, and that
 your intended usage complies with the applicable subscription and organization
 policies. **Successful token authentication is not proof that sharing a
 subscription through an app is permitted.** See the
-[SDK authentication guide](https://github.com/github/copilot-sdk/blob/v1.0.31/docs/auth/authenticate.md).
+[SDK authentication guide](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/docs/auth/authenticate.md).
 
 ```sh
 export PAPERLENS_AI=true
@@ -162,35 +162,36 @@ Copilot home, repository instructions or installed MCP servers.
 
 | Component | Pin |
 |---|---|
-| Go SDK | `github.com/github/copilot-sdk/go v1.0.31` |
-| CLI release artifact | `github/copilot-cli v1.0.109`, SHA-256 verified |
-| CLI version in isolated homes | `1.0.109` on macOS and Linux |
+| Go SDK | `github.com/microsoft/copilot-sdk/go/v2 v2.0.6` |
+| Copilot runtime | `1.0.119`, embedded by the SDK bundler, SHA-256 verified |
 | Default model | `gpt-6-luna` at `low` reasoning effort, configurable and checked against the identity's model list |
 | HTMX | 4.0.1 |
 | Alpine CSP | 3.17.5 |
 
-The CLI release pin comes from the
-[SDK's own `copilotCliVersion`](https://github.com/github/copilot-sdk/blob/v1.0.31/nodejs/package.json).
-Check the version with an isolated home: the release launcher can otherwise use
-an ambient cached runtime. Do not silently substitute an arbitrary installed
-CLI. Download the matching platform artifact and verify
-it against [the release checksums](https://github.com/github/copilot-cli/releases/tag/v1.0.109).
-Docker includes the Linux runtime with fixed checksums. Go's binary alone is not
-sufficient. See [SDK local runtime setup](https://github.com/github/copilot-sdk/blob/v1.0.31/docs/setup/local-cli.md).
+The runtime version is the
+[SDK's own `copilotCliVersion`](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/nodejs/package.json).
+The Docker build runs the
+[SDK bundler](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/go/README.md#distributing-your-application-with-an-embedded-github-copilot-cli),
+which downloads the matching [runtime release](https://github.com/github/copilot-cli/releases/tag/v1.0.119)
+and verifies it against the release's `SHA256SUMS.txt`. The generated file is
+then compared with the committed pin in `internal/copilotbundle/pins/`, which
+fixes the hashes the binary checks again when it extracts the runtime. The
+binary therefore carries its runtime; no CLI install is needed. A local build
+without the bundle needs `COPILOT_CLI_PATH` pointing at a matching runtime
+package.
 
-These are the latest stable SDK/CLI releases checked on 2026-11-10, and the SDK
-release explicitly declares this CLI pairing. Prerelease builds are not
-silently substituted. Dependency pins, image labels, smoke checks and release
-metadata are checked together by a deterministic consistency test.
+Dependency pins, image labels, bundle pins, smoke checks and release metadata
+are checked together by a deterministic consistency test.
 
-Check the installed pair without credentials or model inference:
+Check the runtime without credentials or model inference:
 
 ```sh
-COPILOT_CLI_PATH=/absolute/path/to/pinned/copilot go run ./cmd/paperlens runtime-check
+docker compose run --rm --no-deps paperlens runtime-check
 ```
 
-This verifies the SDK handshake, actual runtime tool list, session deletion and
-local runtime cleanup. It does not validate authentication or model quality.
+This verifies the SDK handshake, the actual runtime tool list, tool
+invocation, forbidden-tool rejection and session cleanup, and prints the
+runtime version. It does not validate authentication or model quality.
 
 ## Data flow and limits
 
@@ -204,23 +205,25 @@ IDs per call). Go enforces all hard filters, budgets and exclusions, regardless
 of model output. In AI mode the original query fills at most three quarters of
 the candidate pool, so later expansions can still add new documents.
 
-The CLI unpacks its pinned package (about 240 MB) once into `pkg-cache` inside
-`PAPERLENS_RUNTIME_DIR` (`COPILOT_PKG_CACHE_HOME`), warmed at startup. That
-folder holds only CLI code; each search's home, session and transcript are
-still created fresh and deleted. In Docker the runtime directory is tmpfs, so
-the cache uses about 240 MB of the container's memory for its lifetime
-(previously each concurrent search unpacked its own copy). Anyone who can
-write the runtime directory can alter the cached CLI, so keep it private to
-the Paperlens user, as with the binary itself.
+Paperlens hosts **one** Copilot runtime in its own process
+([in-process transport](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/go/README.md#in-process-transport)), loaded at
+startup. Each AI search is a session on that runtime with its own working and
+config directory, `PAPERLENS_RUNTIME_DIR/search-*`, which holds the session's
+transcript and is removed after the search. The runtime library (about 210 MB)
+is extracted once into `PAPERLENS_RUNTIME_DIR/home/cache`. In Docker that
+directory is tmpfs, so the extracted runtime uses about 210 MB of the
+container's memory, and the loaded runtime about 200 MB more. Anyone who can
+write the runtime directory can alter the extracted runtime, so keep it private
+to the Paperlens user, as with the binary itself.
 
-When AI is used, the private runtime starts while the original Paperless query
-runs, so CLI start-up (about 1.6 s) overlaps the request instead of following
-it. A runtime that is never used (Paperless error, cancellation) is still torn
-down with the same fail-closed checks.
+Session setup takes about 25 ms and cleanup about 10 ms. Before a search's
+original Paperless query returns, Paperlens already claims its session
+directory and checks the model, so the first search after startup overlaps any
+remaining runtime load with the request. A claim that is never used (Paperless
+error, cancellation) is still released with the same checks.
 
 The model list is cached for up to 10 minutes per process and cleared on any
-session or inference failure. It is capability metadata only: every search
-still starts a fresh runtime that authenticates with the configured token.
+session or inference failure. It is capability metadata only.
 
 Each search logs stage timings and counts (`search timing`, `copilot timing`,
 `search job finished`): Paperless, prefetch, runtime start, model list,
@@ -274,27 +277,38 @@ Recent/newest intent protects strong title/filename relevance from newer
 incidental OCR matches. A year mentioned in a query is not automatically
 converted into an issue-date filter.
 
-Each AI search gets a private runtime directory and conversation. Empty-mode
-defaults, an explicit allowlist, runtime tool-list verification, pre-tool hooks
-and denied permission requests prohibit shell/filesystem/web/MCP/delegation.
-Sessions are disconnected **and deleted**, the process is stopped, and its
-directory is removed. Cancellation also requests abort. Recoverable session RPC
-teardown errors are logged by stage without raw error payloads and affect only
-that search when runtime stop and state removal both succeed. Unconfirmed
-runtime shutdown, a forced cleanup timeout, or failed local-state removal still
-disables AI until restart, with a distinct user-facing notice. The pinned SDK
-does not provide typed process-exit confirmation for an errored `Stop`, so such
-errors remain fail-closed rather than being guessed harmless. A dedicated
-runtime root is exclusively locked before orphan cleanup at startup, including
-keyword-only startup. A second process must use a different runtime directory;
-it cannot sweep another server or evaluator's active sessions.
+Each AI search gets a private session directory and conversation on the
+shared runtime. Empty-mode defaults, an explicit allowlist, runtime tool-list
+verification, pre-tool hooks and denied permission requests prohibit
+shell/filesystem/web/MCP/delegation. After a search the session is disconnected
+(aborted first on cancellation) and its directory, including the transcript, is
+removed and verified gone. Teardown errors are logged by stage without raw
+error payloads. A failed abort followed by a confirmed disconnect affects only
+that search. A disconnect that fails or hangs, or state that cannot be verified
+as removed, marks AI unavailable and makes Paperlens drain and **exit**
+non-zero, so Docker restarts it. A background ping does the
+same after three consecutive failures. Paperlens chooses each session ID before
+creating it; a session whose creation never returned is reaped by the runtime's
+5-minute idle timeout. A dedicated runtime root is exclusively locked before
+orphan cleanup at startup, including keyword-only startup. A second process
+must use a different runtime directory; it cannot sweep another server or
+evaluator's active sessions.
+
+Sharing one runtime has trade-offs compared with a process per search. A native
+runtime crash takes the whole server down until it restarts, keyword search
+included. The runtime's process-wide caches (its user cache and a search-tool
+cache under `PAPERLENS_RUNTIME_DIR/home`) outlive individual searches until the
+next restart, when startup removes them. The runtime receives the process
+environment, so before loading it Paperlens removes credentials and
+`OTEL_*` exporter settings from that environment and passes the Copilot token
+explicitly.
 
 Only the signing key and bounded receipts persist in app storage. Queries,
 document snippets and results live in memory until snapshot expiry; no search
 history is written server-side. Search URLs contain the query and filters, so
 they appear in browser history, bookmarks and any reverse-proxy access logs;
 the recent-searches list stores the same URLs in the browser only. Logs do not include prompts/OCR/model answers or upstream
-error bodies. The CLI's telemetry is disabled. Local cleanup does **not** revoke
+error bodies. The runtime's telemetry is disabled. Local cleanup does **not** revoke
 data already processed by GitHub/model providers; review their applicable data
 handling terms separately. For disk-backed local runs, deleted files are not a
 secure erase. Docker uses a tmpfs runtime directory.
@@ -326,7 +340,7 @@ errors retain a complete upload page with a fresh form nonce.
 For released images and later Komodo deployment, use
 [compose.release.yaml](compose.release.yaml) and the digest-pinned environment
 asset from [GitHub Releases](https://github.com/guigui42/paperlens/releases).
-The image includes the pinned Copilot CLI; the Docker host needs no CLI install.
+The image embeds the pinned Copilot runtime; the Docker host needs no CLI install.
 See [Docker releases and Komodo](docs/docker-release.md) for registry access,
 secret files, updates, rollback and the Actions publication workflow.
 
@@ -344,8 +358,8 @@ docker compose logs --tail=50
 
 The example publishes only loopback, drops capabilities, uses a read-only root
 filesystem, runs non-root, persists receipts/keys in `/data`, and uses tmpfs for
-runtime state. `/runtime` needs the `exec` mount option because the pinned CLI
-extracts and loads its native addon there. Upload temporary storage remains on
+runtime state. `/runtime` needs the `exec` mount option because the bundled
+runtime library is extracted and loaded there. Upload temporary storage remains on
 the separate `noexec` `/tmp` mount. This permits the trusted runtime's native
 library loading, not model shell/filesystem tools. Put a LAN/VPN reverse proxy
 in front if needed, preserving the

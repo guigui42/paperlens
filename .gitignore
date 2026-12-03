@@ -10,3 +10,4 @@ coverage.out
 __pycache__/
 /paperlens
 *.log
+internal/copilotbundle/zcopilot*
