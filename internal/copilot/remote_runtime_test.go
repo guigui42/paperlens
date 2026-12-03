@@ -129,16 +129,33 @@ func (s *runtimeServer) client(t *testing.T) *sdk.Client {
 	return c
 }
 
-// absent asserts the server itself reports the session gone.
+// absent asserts, read-only, that the server reports the session gone and no
+// Paperlens session left. The server can take over a second to list a new
+// session, so it checks again after that lag; a session present at either
+// check fails.
 func (s *runtimeServer) absent(t *testing.T, id string) {
 	t.Helper()
 	c := s.client(t)
-	if !confirmGone(sdkRemote{c}, id) {
-		t.Fatal("session still exists on the shared runtime", id)
-	}
-	owned, err := ownedSessions(sdkRemote{c}, time.Now())
-	if err != nil || len(owned) != 0 {
-		t.Fatal("Paperlens sessions remain on the shared runtime", owned, err)
+	for i := 0; i < 2; i++ {
+		if i > 0 {
+			time.Sleep(1500 * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		m, err := c.GetSessionMetadata(ctx, id)
+		if err != nil || m != nil {
+			cancel()
+			t.Fatal("session metadata still on the shared runtime", id, m, err)
+		}
+		sessions, err := c.ListSessions(ctx, nil)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range sessions {
+			if m.SessionID == id || searchSessionID.MatchString(m.SessionID) || checkSessionID.MatchString(m.SessionID) {
+				t.Fatal("Paperlens session remains on the shared runtime", m.SessionID)
+			}
+		}
 	}
 }
 

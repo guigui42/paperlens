@@ -117,8 +117,9 @@ func bounded(ctx context.Context, f func() error) error {
 	}
 }
 
-func step(f func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), remoteStepTimeout)
+// step bounds one RPC by remoteStepTimeout within ctx.
+func step(ctx context.Context, f func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, remoteStepTimeout)
 	defer cancel()
 	return bounded(ctx, func() error { return f(ctx) })
 }
@@ -136,8 +137,8 @@ func notFound(err error) bool {
 // not contain it. Sessions are created with their ID as name, so a listing
 // covers them; a session that is neither listed nor has metadata has no
 // persisted events, which is where prompts and tool results are stored.
-func confirmGone(rt remoteRuntime, id string) bool {
-	err := step(func(ctx context.Context) error { return rt.DeleteSession(ctx, id) })
+func confirmGone(ctx context.Context, rt remoteRuntime, id string) bool {
+	err := step(ctx, func(ctx context.Context) error { return rt.DeleteSession(ctx, id) })
 	if err == nil {
 		return true
 	}
@@ -145,15 +146,15 @@ func confirmGone(rt remoteRuntime, id string) bool {
 		return false
 	}
 	var meta *sdk.SessionMetadata
-	if err = step(func(ctx context.Context) (e error) { meta, e = rt.GetSessionMetadata(ctx, id); return e }); err != nil || meta != nil {
+	if err = step(ctx, func(ctx context.Context) (e error) { meta, e = rt.GetSessionMetadata(ctx, id); return e }); err != nil || meta != nil {
 		return false
 	}
 	for i := 0; i < 2; i++ {
-		if i > 0 && !sleep(context.Background(), listingLag) {
+		if i > 0 && !sleep(ctx, listingLag) {
 			return false
 		}
 		var listed []sdk.SessionMetadata
-		if err = step(func(ctx context.Context) (e error) { listed, e = rt.ListSessions(ctx, nil); return e }); err != nil {
+		if err = step(ctx, func(ctx context.Context) (e error) { listed, e = rt.ListSessions(ctx, nil); return e }); err != nil {
 			return false
 		}
 		if slices.ContainsFunc(listed, func(m sdk.SessionMetadata) bool { return m.SessionID == id }) {
@@ -185,27 +186,30 @@ func (a *Agent) remoteTeardown(rt remoteRuntime, cancelled bool, id string, sess
 
 // endRemoteSession aborts (when cancelled) and disconnects a session, then
 // deletes it whatever those reported: the server's confirmation decides.
+// It runs after the caller's context may have ended, so each step is bounded
+// on its own rather than by that context.
 func endRemoteSession(rt remoteRuntime, cancelled bool, id string, session cleanupSession) (gone, rpcFailed bool) {
+	ctx := context.Background()
 	if session != nil {
 		if cancelled {
-			if step(session.Abort) != nil {
+			if step(ctx, session.Abort) != nil {
 				rpcFailed = true
 				slog.Warn("copilot session teardown failed", "stage", "abort")
 			}
 		}
-		if step(func(context.Context) error { return session.Disconnect() }) != nil {
+		if step(ctx, func(context.Context) error { return session.Disconnect() }) != nil {
 			rpcFailed = true
 			slog.Warn("copilot session teardown failed", "stage", "disconnect")
 		}
 	}
-	return confirmGone(rt, id), rpcFailed
+	return confirmGone(ctx, rt, id), rpcFailed
 }
 
 // ownedSessions lists Paperlens sessions on the shared server. Sessions of
 // other clients (such as n8n-copilot) never match.
-func ownedSessions(rt remoteRuntime, now time.Time) ([]string, error) {
+func ownedSessions(ctx context.Context, rt remoteRuntime, now time.Time) ([]string, error) {
 	var listed []sdk.SessionMetadata
-	if err := step(func(ctx context.Context) (e error) { listed, e = rt.ListSessions(ctx, nil); return e }); err != nil {
+	if err := step(ctx, func(ctx context.Context) (e error) { listed, e = rt.ListSessions(ctx, nil); return e }); err != nil {
 		return nil, err
 	}
 	var ids []string
@@ -219,9 +223,10 @@ func ownedSessions(rt remoteRuntime, now time.Time) ([]string, error) {
 
 // reconcile closes and deletes every Paperlens session left on the shared
 // server (tracked by this process or listed from an earlier one) and then
-// confirms none remain. It runs only while no search holds a session.
-func (a *Agent) reconcile(rt remoteRuntime) (removed int, err error) {
-	listed, err := ownedSessions(rt, time.Now())
+// confirms none remain. It runs only while no search holds a session, and
+// stops between and within steps once ctx ends so shutdown is not held up.
+func (a *Agent) reconcile(ctx context.Context, rt remoteRuntime) (removed int, err error) {
+	listed, err := ownedSessions(ctx, rt, time.Now())
 	if err != nil {
 		return 0, errors.New("cannot list sessions on the shared runtime")
 	}
@@ -232,18 +237,23 @@ func (a *Agent) reconcile(rt remoteRuntime) (removed int, err error) {
 		}
 	}
 	for _, id := range targets {
-		if step(func(ctx context.Context) error { return rt.CloseSession(ctx, id) }) != nil {
+		if ctx.Err() != nil {
+			return removed, errors.New("reconciliation cancelled")
+		}
+		if step(ctx, func(ctx context.Context) error { return rt.CloseSession(ctx, id) }) != nil {
 			slog.Warn("copilot leftover session close failed; deleting anyway")
 		}
-		if !confirmGone(rt, id) {
+		if !confirmGone(ctx, rt, id) {
 			return removed, errors.New("a leftover Paperlens session could not be removed")
 		}
 		a.untrack(id)
 		removed++
 	}
 	// A session created just before the first listing may appear late.
-	sleep(context.Background(), listingLag)
-	remaining, err := ownedSessions(rt, time.Now())
+	if !sleep(ctx, listingLag) {
+		return removed, errors.New("reconciliation cancelled")
+	}
+	remaining, err := ownedSessions(ctx, rt, time.Now())
 	if err != nil {
 		return removed, errors.New("cannot confirm leftover sessions were removed")
 	}
@@ -363,7 +373,10 @@ func (a *Agent) recover(ctx context.Context, done chan struct{}) {
 			continue
 		}
 		backoff = recoverBackoffMin
-		removed, err := a.reconcile(sdkRemote{client})
+		removed, err := a.reconcile(ctx, sdkRemote{client})
+		if ctx.Err() != nil {
+			return
+		}
 		if err == nil {
 			a.gateMu.Lock()
 			enabled = a.failures == episode

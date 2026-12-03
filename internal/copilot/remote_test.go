@@ -20,6 +20,7 @@ type fakeServer struct {
 	deleteErr error // returned instead of deleting
 	listErr   error
 	keep      bool // answer "not found" but keep listing the session
+	block     bool // hold every deletion until its context ends
 	closed    []string
 }
 
@@ -33,7 +34,11 @@ func newFakeServer(ids ...string) *fakeServer {
 	return f
 }
 
-func (f *fakeServer) DeleteSession(_ context.Context, id string) error {
+func (f *fakeServer) DeleteSession(ctx context.Context, id string) error {
+	if f.block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.deleteErr != nil {
@@ -155,7 +160,7 @@ func TestReconcileRemovesOnlyPaperlensSessions(t *testing.T) {
 	server.sessions[stale] = time.Now().Add(-2 * checkStaleAfter)
 	a, _ := remoteAgent(t)
 	a.track(tracked, possiblyCreated)
-	removed, err := a.reconcile(server)
+	removed, err := a.reconcile(context.Background(), server)
 	if err != nil || removed != 3 {
 		t.Fatal(removed, err)
 	}
@@ -174,13 +179,35 @@ func TestReconcileRemovesOnlyPaperlensSessions(t *testing.T) {
 	}
 	stuck := newFakeServer(sessionID())
 	stuck.keep = true
-	if _, err = a.reconcile(stuck); err == nil {
+	if _, err = a.reconcile(context.Background(), stuck); err == nil {
 		t.Fatal("reconciliation succeeded while a Paperlens session remained")
 	}
 	broken := newFakeServer()
 	broken.listErr = errors.New("synthetic")
-	if _, err = a.reconcile(broken); err == nil {
+	if _, err = a.reconcile(context.Background(), broken); err == nil {
 		t.Fatal("reconciliation succeeded without listing")
+	}
+}
+
+func TestReconcileStopsWhenCancelled(t *testing.T) {
+	a, _ := remoteAgent(t)
+	server := newFakeServer()
+	server.block = true
+	for range 20 {
+		id := sessionID()
+		server.sessions[id] = time.Now()
+		a.track(id, possiblyCreated)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	start := time.Now()
+	removed, err := a.reconcile(ctx, server)
+	// Uncancellable, each blocked deletion would hold for remoteStepTimeout.
+	if err == nil || removed != 0 || time.Since(start) > remoteStepTimeout/2 {
+		t.Fatal(removed, err, time.Since(start))
+	}
+	if len(a.trackedIDs()) != 20 {
+		t.Fatal("a cancelled reconciliation untracked sessions it did not remove")
 	}
 }
 

@@ -152,7 +152,7 @@ func SmokeRemote(ctx context.Context, remote Remote) (version string, err error)
 			err = errors.Join(err, errors.New("runtime-check session deletion was not confirmed by the shared runtime"))
 			return
 		}
-		if step(func(c context.Context) error { _, e := client.Ping(c, "paperlens runtime-check"); return e }) != nil {
+		if step(context.Background(), func(c context.Context) error { _, e := client.Ping(c, "paperlens runtime-check"); return e }) != nil {
 			err = errors.Join(err, errors.New("shared runtime stopped answering after the check"))
 		}
 	}()
