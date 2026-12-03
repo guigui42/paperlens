@@ -20,8 +20,14 @@ const homeName = "home"
 const pkgCacheName = "pkg-cache"
 
 // Prepare exclusively owns the dedicated runtime root before removing orphan
-// state. It works without a runtime for keyword-only startup cleanup.
+// state. It works without a runtime for keyword-only startup cleanup. In
+// remote mode there is no local runtime state: Prepare only starts with AI
+// off until the first reconciliation.
 func (a *Agent) Prepare() error {
+	if a.Remote != nil {
+		a.prepareRemote()
+		return nil
+	}
 	if !filepath.IsAbs(a.Root) || (a.Path != "" && !filepath.IsAbs(a.Path)) {
 		return errors.New("absolute runtime paths required")
 	}
@@ -88,8 +94,12 @@ func sweepHome(home string) error {
 }
 
 // Warm loads the shared runtime at boot, extracting the bundle on first use,
-// so the first search does not pay for it.
+// so the first search does not pay for it. In remote mode it connects and
+// reconciles leftover sessions instead, in the background if that is slow.
 func (a *Agent) Warm(ctx context.Context) error {
+	if a.Remote != nil {
+		return a.warmRemote(ctx)
+	}
 	_, err := a.Start(ctx)
 	return err
 }

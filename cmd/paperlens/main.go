@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -24,14 +26,10 @@ import (
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "runtime-check" {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		version, err := copilot.Smoke(ctx, os.Getenv("COPILOT_CLI_PATH"))
-		if err != nil {
+		if err := runtimeCheck(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Printf("Copilot runtime %s: restricted SDK/runtime handshake and cleanup passed; no model inference\n", version)
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "health" {
@@ -46,6 +44,33 @@ func main() {
 		os.Exit(1)
 	}
 }
+
+// runtimeCheck runs the credential-free check against the runtime the server
+// would use: the bundled in-process one, or the shared remote server.
+func runtimeCheck() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	remote, err := config.Remote()
+	if err != nil {
+		return err
+	}
+	if remote != nil {
+		version, err := copilot.SmokeRemote(ctx, copilot.Remote(*remote))
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Copilot runtime %s at %s: restricted remote session, tool surface and server-confirmed deletion passed; no model inference\n",
+			version, net.JoinHostPort(remote.Host, strconv.Itoa(remote.Port)))
+		return nil
+	}
+	version, err := copilot.Smoke(ctx, os.Getenv("COPILOT_CLI_PATH"))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Copilot runtime %s: restricted SDK/runtime handshake and cleanup passed; no model inference\n", version)
+	return nil
+}
+
 func run() (err error) {
 	c, err := config.Load()
 	if err != nil {
@@ -54,7 +79,8 @@ func run() (err error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// A shared runtime that can't be trusted can't be restarted in-process;
-	// the server drains and exits non-zero so the container restarts.
+	// the server drains and exits non-zero so the container restarts. A
+	// remote runtime failure only disables AI until it is reconciled.
 	fatal := make(chan string, 1)
 	agent := &copilot.Agent{Path: c.CLIPath, Token: c.CopilotToken, Model: c.Model, Effort: c.ReasoningEffort, Root: c.RuntimeDir,
 		Fatal: func(reason string) {
@@ -63,6 +89,9 @@ func run() (err error) {
 			default:
 			}
 		}}
+	if c.Runtime != nil {
+		agent.Remote = &copilot.Remote{Host: c.Runtime.Host, Port: c.Runtime.Port, Token: c.Runtime.Token}
+	}
 	if err := agent.Prepare(); err != nil {
 		return err
 	}
@@ -80,7 +109,11 @@ func run() (err error) {
 	if c.AI && !c.Demo {
 		warm, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		if err := agent.Warm(warm); err != nil {
-			slog.Warn("copilot runtime did not load at startup; searches will retry")
+			if agent.Remote != nil {
+				slog.Warn("shared copilot runtime not reconciled at startup; AI stays off until it is", "ai", agent.AIState())
+			} else {
+				slog.Warn("copilot runtime did not load at startup; searches will retry")
+			}
 		}
 		cancel()
 	}
@@ -125,7 +158,11 @@ func run() (err error) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(listener) }()
-	slog.Info("Paperlens listening", "demo", c.Demo, "ai", c.AI)
+	runtime := "in-process"
+	if c.Runtime != nil {
+		runtime = "remote"
+	}
+	slog.Info("Paperlens listening", "demo", c.Demo, "ai", c.AI, "copilot_runtime", runtime)
 	var exitErr error
 	select {
 	case err := <-done:
@@ -187,6 +224,9 @@ func health() error {
 	if res.StatusCode != 200 {
 		return errors.New("unhealthy")
 	}
+	// The body reports AI state, which never affects health or readiness.
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
+	os.Stdout.Write(body)
 	return nil
 }
 

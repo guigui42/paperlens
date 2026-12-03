@@ -13,6 +13,10 @@ var ErrExclusionPolicy = errors.New("AI is unavailable because a required exclus
 // ErrAIDisabled indicates that runtime termination or local cleanup is unverified.
 var ErrAIDisabled = errors.New("AI is disabled until restart because runtime shutdown or local cleanup could not be verified")
 
+// ErrAIUnavailable indicates that a shared remote runtime is unreachable or
+// that Paperlens has not yet confirmed none of its sessions remain on it.
+var ErrAIUnavailable = errors.New("AI is temporarily unavailable while the shared Copilot runtime reconnects and Paperlens confirms its sessions were removed")
+
 // ErrAITeardown marks a single failed search after otherwise verified cleanup.
 var ErrAITeardown = errors.New("AI session teardown reported an error; this search uses keyword results")
 
@@ -26,7 +30,7 @@ var (
 )
 
 func agentFailureNotice(err error) string {
-	for _, safe := range []error{ErrAIDisabled, ErrAITeardown, ErrAIRuntime, ErrAIAuthentication, ErrAIModel, ErrAISession, ErrAIInference} {
+	for _, safe := range []error{ErrAIDisabled, ErrAIUnavailable, ErrAITeardown, ErrAIRuntime, ErrAIAuthentication, ErrAIModel, ErrAISession, ErrAIInference} {
 		if errors.Is(err, safe) {
 			return safe.Error()
 		}
