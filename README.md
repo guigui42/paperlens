@@ -193,6 +193,61 @@ This verifies the SDK handshake, the actual runtime tool list, tool
 invocation, forbidden-tool rejection and session cleanup, and prints the
 runtime version. It does not validate authentication or model quality.
 
+### Shared remote runtime (optional)
+
+By default Paperlens loads its own runtime in-process. To save memory when
+other apps on the same host already run Copilot, it can instead attach to a
+shared [`copilot-runtime --server`](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/docs/setup/backend-services.md)
+over TCP. Remote mode is opt-in: with neither setting below, nothing changes.
+
+| Variable | Meaning |
+|---|---|
+| `PAPERLENS_COPILOT_RUNTIME_ADDR` | `host:port` of the shared server, for example `copilot-runtime:4321`. No scheme or path. |
+| `PAPERLENS_COPILOT_RUNTIME_TOKEN_FILE` | File holding the server's `COPILOT_CONNECTION_TOKEN`. |
+
+Set both or neither; one alone is a startup error. In remote mode:
+
+- The server holds the GitHub credential. `COPILOT_GITHUB_TOKEN[_FILE]` is not
+  required and is never sent, so you can keep it configured for an in-process
+  rollback. `COPILOT_CLI_PATH`, the bundled runtime and `PAPERLENS_RUNTIME_DIR`
+  are unused: nothing is extracted and the `/runtime` tmpfs stays empty.
+- The server must run the pinned runtime version (`1.0.119`); the protocol is
+  negotiated on connect and mismatches fail. Upgrade the server and Paperlens
+  together.
+- Each search is a session on the server named `paperlens-<random>`, with the
+  same restricted tool surface, manual permission mode, pre-tool allowlist and
+  per-session tool-list verification as in-process. Any of those failing over
+  TCP fails the search closed. Session state lives in the server's home.
+  Paperlens trusts the server to keep sessions of different clients apart.
+- After a search, Paperlens disconnects and deletes the session. Deletion
+  counts only when the server confirms it: the delete succeeds, or the server
+  answers "not found", has no metadata for the session, and two listings
+  1.5 s apart do not contain it. Transport errors never count.
+- A runtime failure (connection lost, liveness ping failed, deletion not
+  confirmed) **disables AI only**. Keyword search keeps serving and the process
+  does not exit. Paperlens reconnects with backoff (1 s to 30 s), waits for
+  in-flight searches to finish their own teardown, then reconciles: it closes
+  and deletes every `paperlens-*` session left on the server and confirms none
+  remain. AI turns back on only after a clean reconciliation. If sessions
+  cannot be removed, AI stays off, the log says an operator must restart
+  `copilot-runtime`, and Paperlens retries every minute. The same
+  reconciliation runs at startup before AI is enabled.
+- Run one Paperlens instance per runtime server: reconciliation removes every
+  `paperlens-*` session it finds.
+
+`paperlens health` prints the AI state (`ai: enabled (remote runtime)`,
+`ai: disabled (...)`); `/readyz` is unchanged. `runtime-check` uses the remote
+server when both settings are present, without touching a running server's
+searches.
+
+Trade-offs you accept with a shared server: prompts and document excerpts
+cross plaintext TCP between containers; anyone holding the connection token
+gets the full runtime (shell and file tools, the server's GitHub credential),
+because the restricted mode is chosen by the client; transcripts live on the
+server until deletion, so Paperlens can confirm deletion through the server's
+API but cannot check its disk; and one runtime outage removes AI from every
+attached app. Keep the server on an internal network with no published ports.
+
 ## Data flow and limits
 
 The original query is searched in Paperless first. Go then reads excerpts for
@@ -277,6 +332,9 @@ Recent/newest intent protects strong title/filename relevance from newer
 incidental OCR matches. A year mentioned in a query is not automatically
 converted into an issue-date filter.
 
+This section describes the default in-process runtime; see
+[Shared remote runtime](#shared-remote-runtime-optional) for remote mode.
+
 Each AI search gets a private session directory and conversation on the
 shared runtime. Empty-mode defaults, an explicit allowlist, runtime tool-list
 verification, pre-tool hooks and denied permission requests prohibit
@@ -359,15 +417,16 @@ docker compose logs --tail=50
 The example publishes only loopback, drops capabilities, uses a read-only root
 filesystem, runs non-root, persists receipts/keys in `/data`, and uses tmpfs for
 runtime state. `/runtime` needs the `exec` mount option because the bundled
-runtime library is extracted and loaded there. Upload temporary storage remains on
+runtime library is extracted and loaded there (unused in remote mode). Upload temporary storage remains on
 the separate `noexec` `/tmp` mount. This permits the trusted runtime's native
 library loading, not model shell/filesystem tools. Put a LAN/VPN reverse proxy
 in front if needed, preserving the
 configured Host. The example is not a household-stack deployment.
 
-`/healthz` checks the HTTP process. `/readyz` checks access to the metadata
-vocabulary (subject to its short cache). Copilot failures degrade search rather
-than taking keyword search offline.
+`/healthz` checks the HTTP process and reports the AI state in its body.
+`/readyz` checks access to the metadata vocabulary (subject to its short
+cache). Copilot failures degrade search rather than taking keyword search
+offline.
 
 ## Install on your phone
 

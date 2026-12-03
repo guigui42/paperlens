@@ -100,6 +100,68 @@ docker build --target bench -t paperlens-bench:v2 .
 COPILOT_GITHUB_TOKEN=... scripts/bench-runtime.sh ./bench 2 "paperlens-bench:v2:shared" "-rounds 2 -c 2"
 ```
 
+## Shared remote runtime (opt-in)
+
+Remote mode was validated credential-free against the official
+`copilot-runtime --server` from
+[runtime 1.0.119](https://github.com/github/copilot-cli/releases/tag/v1.0.119)
+(`github-copilot-1.0.119-<platform>.tgz`, verified against the release
+`SHA256SUMS.txt`), on loopback with a random connection token and the
+production flags (`--session-idle-timeout 300 --log-level error
+--no-auto-update --no-auto-login --auth-token-env COPILOT_GITHUB_TOKEN`), with
+no GitHub credential. [CI](../.github/workflows/ci.yml) runs the same check on
+linux-x64 through `scripts/remote-runtime-test.sh`; it was also run locally on
+darwin-arm64.
+
+| Scenario | Result |
+|---|---|
+| Connect, wrong token | Rejected with `AUTHENTICATION_FAILED` (JSON-RPC -32002) |
+| `runtime-check` (binary, remote) | Restricted session, three-tool surface, application tool runs, `bash` refused, deletion confirmed by the server, ping afterwards |
+| Two searches through `Begin`/`Rank` | Session created with a client-assigned `paperlens-*` ID, manual permission mode confirmed, tool list verified, prompt persisted on the server, inference fails without a credential, session deleted; AI stays on and the server lists no Paperlens session |
+| Client killed mid-session (`SIGKILL` after its prompt persisted), Paperlens restarted | Startup reconciliation closed and deleted the orphan before enabling AI |
+| Connection dropped after `session.create` reached the server, before the reply | Search fell back; the session the server created was deleted over the reconnected transport; AI on afterwards, nothing left |
+| Server killed and restarted with the same home (holding a persisted orphan) | AI disabled within one liveness interval, searches refused with the "temporarily unavailable" notice, process kept running; after restart AI recovered without a redeploy and the orphan was removed |
+| Full binary with a Paperless stub, runtime killed then restarted | `health` showed `ai: enabled (remote runtime)`, then `ai: disabled (remote runtime reconnecting or reconciling)` with `/readyz` still ready, then enabled again after the backoff reached the restarted server |
+
+What the runtime does, as observed on 1.0.119:
+
+- Client-assigned session IDs are honoured. `session.delete` works on a live
+  session, on one whose client disconnected, and on one created without any
+  turn. Deleting an unknown or already-deleted ID returns `Session file not
+  found for <id>`.
+- Prompts and tool results are written to the session's `events.jsonl` on the
+  first turn; from then on the session is listed. Credential-free, a session
+  without a turn was **not** listed, even with a name, although
+  `session.getMetadata` found the named one. Paperlens therefore names each
+  session with its ID, tracks the sessions it sent in memory and deletes them
+  by ID, and only accepts "not found" as absence when metadata is empty and two
+  listings 1.5 s apart do not show it. A session the listing cannot see after a
+  Paperlens crash holds no prompt or document data (at most `session.start`) and
+  is reaped by the server's idle timeout or restart.
+- `sessions.close` is idempotent and disposes a session held by another (or a
+  dead) connection; reconciliation calls it before deleting.
+- After deletion the server keeps a 0-byte
+  `session-state/.session-operation-locks/<id>.lock` per session. It holds no
+  data and is ignored.
+- The Go SDK reconnects a TCP client on the next call after the server comes
+  back.
+
+Limits of remote mode:
+
+- Deletion is verified through the server's API only. Paperlens cannot inspect
+  the server's disk, so on-disk removal of transcripts is no longer verifiable
+  by Paperlens; it trusts the server, as it trusts it for session isolation.
+- Prompts and excerpts cross plaintext TCP between containers, and the
+  connection token grants the full runtime.
+- Latency, memory and the contention test with other clients on the same
+  server are measured on the deployment host, not here.
+
+Reproduce:
+
+```sh
+bash scripts/remote-runtime-test.sh
+```
+
 ## Synthetic relevance result
 
 | Measure | Result |

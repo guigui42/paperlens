@@ -97,13 +97,19 @@ func (a *Agent) lock(ctx context.Context) error {
 
 func (a *Agent) unlock() { <-a.sharedLock }
 
-// Failed reports whether the runtime was declared untrustworthy.
-func (a *Agent) Failed() bool { return a.unhealthy.Load() }
+// Failed reports whether the in-process runtime was declared untrustworthy.
+// A remote runtime failure only disables AI until recovery, so it never
+// fails the process.
+func (a *Agent) Failed() bool { return a.Remote == nil && a.unhealthy.Load() }
 
 // Start loads the shared in-process runtime once. Warm calls it at boot; a
 // search calls it again only if that failed. A start is bounded by the
 // caller's context: the SDK returns when it ends and disposes the runtime.
+// In remote mode it connects to the shared server, reconnecting if needed.
 func (a *Agent) Start(ctx context.Context) (*sdk.Client, error) {
+	if a.Remote != nil {
+		return a.startRemote(ctx)
+	}
 	if err := a.lock(ctx); err != nil {
 		return nil, err
 	}
@@ -133,8 +139,11 @@ func (a *Agent) Start(ctx context.Context) (*sdk.Client, error) {
 	return client, nil
 }
 
-// Stop unloads the shared runtime at shutdown, bounded on the wall clock.
+// Stop unloads the shared runtime at shutdown, or disconnects from the
+// remote one, bounded on the wall clock.
 func (a *Agent) Stop() error {
+	// Recovery takes the start lock, so it must end before Stop takes it.
+	a.stopRecovery()
 	if err := a.lock(context.Background()); err != nil {
 		return err
 	}
@@ -144,8 +153,11 @@ func (a *Agent) Stop() error {
 	}
 	client := a.shared
 	a.shared = nil
-	close(a.stopWatch)
-	<-a.watchDone
+	if a.stopWatch != nil {
+		close(a.stopWatch)
+		<-a.watchDone
+		a.stopWatch, a.watchDone = nil, nil
+	}
 	done := make(chan error, 1)
 	go func() { done <- client.Stop() }()
 	select {
@@ -157,7 +169,8 @@ func (a *Agent) Stop() error {
 }
 
 // watch pings the runtime; a hung or failing runtime cannot be restarted
-// in-process, so repeated failures end the process.
+// in-process, so repeated failures end the process. In remote mode one
+// failure disables AI and starts recovery, and watching pauses meanwhile.
 func (a *Agent) watch(client pinger, stop, done chan struct{}) {
 	defer close(done)
 	tick := time.NewTicker(livenessEvery)
@@ -169,12 +182,21 @@ func (a *Agent) watch(client pinger, stop, done chan struct{}) {
 			return
 		case <-tick.C:
 		}
+		if a.Remote != nil && a.unhealthy.Load() {
+			failures = 0
+			continue
+		}
 		if alive(client) {
 			failures = 0
 			continue
 		}
 		failures++
 		slog.Warn("copilot runtime liveness check failed", "consecutive", failures)
+		if a.Remote != nil {
+			a.fail("liveness")
+			failures = 0
+			continue
+		}
 		if failures >= livenessFailures {
 			a.fail("liveness")
 			return
@@ -204,8 +226,13 @@ func alive(client pinger) bool {
 	}
 }
 
-// fail disables AI and asks the process to exit, once.
+// fail disables AI and asks the process to exit, once. In remote mode it
+// disables AI until recovery reconciles the shared server instead.
 func (a *Agent) fail(reason string) {
+	if a.Remote != nil {
+		a.disable(reason)
+		return
+	}
 	a.unhealthy.Store(true)
 	a.fatalOnce.Do(func() {
 		slog.Error("copilot runtime can no longer be trusted; exiting so the container restarts", "reason", reason)

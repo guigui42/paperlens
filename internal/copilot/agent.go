@@ -27,17 +27,23 @@ import (
 )
 
 // Agent implements the application-owned tool surface on one shared
-// in-process runtime: each search is a session on it, with a private
-// directory removed afterwards. Path optionally overrides the bundled runtime.
-// Effort is a reasoning effort level; empty leaves the model default.
+// runtime: each search is a session on it. In-process (the default), each
+// session has a private directory removed afterwards and Path optionally
+// overrides the bundled runtime. With Remote set, sessions live on a shared
+// copilot-runtime server and are deleted there. Effort is a reasoning effort
+// level; empty leaves the model default.
 type Agent struct {
 	Path, Token, Model, Root, Effort string
+	// Remote selects a shared copilot-runtime server; nil keeps the
+	// in-process runtime. Token and Path are then unused.
+	Remote *Remote
 	// CacheHome is where the bundled runtime is extracted; empty uses the
 	// runtime's own home. runtime-check points it at the server's copy.
 	CacheHome string
-	// Fatal is called once, on its own goroutine, when the shared runtime can
-	// no longer be trusted. The process should drain and exit non-zero so the
-	// container is restarted.
+	// Fatal is called once, on its own goroutine, when the in-process runtime
+	// can no longer be trusted. The process should drain and exit non-zero so
+	// the container is restarted. Remote mode never calls it: AI is disabled
+	// and recovered instead.
 	Fatal         func(reason string)
 	unhealthy     atomic.Bool
 	fatalOnce     sync.Once
@@ -50,6 +56,17 @@ type Agent struct {
 	shared        *sdk.Client
 	stopWatch     chan struct{}
 	watchDone     chan struct{}
+	// Remote mode: sessions sent to the server, the search admission gate
+	// and the recovery loop.
+	tracked         map[string]sessionTrack
+	gateMu          sync.Mutex
+	active          int
+	failures        int
+	recovering      bool
+	recoverCtx      context.Context
+	recoverCancel   context.CancelFunc
+	recoverDone     chan struct{}
+	reconcileFailed atomic.Bool
 }
 
 // modelTTL bounds how long a listed model is reused. The cache is capability
@@ -321,27 +338,31 @@ func (a *Agent) Begin(ctx context.Context) (search.Run, error) {
 }
 
 func (a *Agent) begin(ctx context.Context, overlap bool) (r *run, err error) {
-	if a.unhealthy.Load() {
-		return nil, search.ErrAIDisabled
+	if !a.enter() {
+		return nil, a.disabledErr()
 	}
 	r = &run{a: a, overlap: overlap, id: sessionID()}
 	defer func() {
 		if err != nil {
-			if r.dir != "" {
-				if cleanErr := r.release(ctx.Err() != nil, nil); cleanErr != nil {
-					err = cleanErr
-				}
+			if cleanErr := r.release(ctx.Err() != nil, nil); cleanErr != nil {
+				err = cleanErr
 			}
 			r.stats.log(a.Model, overlap, false, err)
 			r = nil
 		}
 	}()
-	if r.dir, err = os.MkdirTemp(a.Root, "search-"); err != nil {
-		r.dir = ""
-		return r, search.ErrAIRuntime
+	if a.Remote == nil {
+		if r.dir, err = os.MkdirTemp(a.Root, "search-"); err != nil {
+			r.dir = ""
+			return r, search.ErrAIRuntime
+		}
 	}
 	mark := time.Now()
 	if r.client, err = a.Start(ctx); err != nil {
+		if a.Remote != nil && ctx.Err() == nil {
+			a.fail("connect")
+			return r, search.ErrAIUnavailable
+		}
 		return r, search.ErrAIRuntime
 	}
 	r.stats.start = time.Since(mark)
@@ -362,14 +383,21 @@ func (a *Agent) begin(ctx context.Context, overlap bool) (r *run, err error) {
 	return r, nil
 }
 
-// release ends the search's session and verifies its state is gone.
-func (r *run) release(cancelled bool, session *sdk.Session) error {
+// release ends the search's session, verifies its state is gone and ends
+// the search's admission.
+func (r *run) release(cancelled bool, session *sdk.Session) (err error) {
+	defer r.a.leave()
 	var target cleanupSession
 	if session != nil {
 		target = session
 	}
 	mark := time.Now()
-	err := r.a.cleanupSession(cancelled, r.dir, filepath.Join(r.dir, "session-state", r.id), target, teardownTimeout)
+	switch {
+	case r.a.Remote != nil && r.client != nil:
+		err = r.a.remoteTeardown(sdkRemote{r.client}, cancelled, r.id, target)
+	case r.a.Remote == nil && r.dir != "":
+		err = r.a.cleanupSession(cancelled, r.dir, filepath.Join(r.dir, "session-state", r.id), target, teardownTimeout)
+	}
 	r.stats.mu.Lock()
 	r.stats.done = time.Since(mark)
 	r.stats.mu.Unlock()
@@ -402,7 +430,7 @@ func (r *run) Rank(ctx context.Context, query string, t search.Tools) (ranking s
 	// An overlapped claim may predate another search latching the fail-closed
 	// state; never open a session after it.
 	if a.unhealthy.Load() {
-		return ranking, search.ErrAIDisabled
+		return ranking, a.disabledErr()
 	}
 	prompt, err := requestPrompt(query, t)
 	if err != nil {
@@ -413,10 +441,19 @@ func (r *run) Rank(ctx context.Context, query string, t search.Tools) (ranking s
 	config := sessionConfig(ctx, r.dir, a.Model, t)
 	config.SessionID = r.id
 	config.Inference.ReasoningEffort = a.effortFor(r.entry)
+	if a.Remote != nil {
+		// Named sessions are listed even before their first turn, so
+		// reconciliation finds them after a crash.
+		config.Name = r.id
+		a.track(r.id, possiblyCreated)
+	}
 	session, err = r.client.CreateSession(ctx, config)
 	if err != nil {
 		a.forgetModel()
 		return ranking, search.ErrAISession
+	}
+	if a.Remote != nil {
+		a.track(r.id, confirmedCreated)
 	}
 	if err = verifyToolSurface(ctx, session); err != nil {
 		a.forgetModel()

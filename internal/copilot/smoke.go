@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/guigui42/paperlens/internal/paperless"
 	"github.com/guigui42/paperlens/internal/search"
@@ -84,22 +85,82 @@ func Smoke(ctx context.Context, path string) (version string, err error) {
 	if err != nil {
 		return "", fmt.Errorf("restricted session creation failed: %w", err)
 	}
-	if err = verifyToolSurface(ctx, session); err != nil {
+	if err = checkSession(ctx, session); err != nil {
 		return "", err
+	}
+	return status.Version, nil
+}
+
+// checkSession proves the restricted tool surface on a live session: only
+// the three application tools exist, one runs, and a built-in tool is refused.
+func checkSession(ctx context.Context, session *sdk.Session) error {
+	if err := verifyToolSurface(ctx, session); err != nil {
+		return err
 	}
 	result, err := session.RPC.Tools.Execute(ctx, &rpc.ToolsExecuteRequest{Name: "lookup_metadata", Arguments: map[string]any{}})
 	if err != nil {
-		return "", fmt.Errorf("application tool invocation failed: %w", err)
+		return fmt.Errorf("application tool invocation failed: %w", err)
 	}
 	expanded, ok := result.(*rpc.ToolResultExpanded)
 	if !ok || expanded.ResultType != "success" {
-		return "", errors.New("application tool invocation did not succeed")
+		return errors.New("application tool invocation did not succeed")
 	}
 	result, err = session.RPC.Tools.Execute(ctx, &rpc.ToolsExecuteRequest{Name: "bash", Arguments: map[string]any{"command": "printf forbidden-tool"}})
 	if err == nil {
 		if expanded, ok = result.(*rpc.ToolResultExpanded); !ok || expanded.ResultType == "success" {
-			return "", errors.New("forbidden tool was not rejected")
+			return errors.New("forbidden tool was not rejected")
 		}
+	}
+	return nil
+}
+
+// checkID names a runtime-check session. Reconciliation by a running server
+// leaves it alone unless it is stale.
+func checkID() string { return "paperlens-check-" + strings.TrimPrefix(sessionID(), "paperlens-") }
+
+// SmokeRemote runs the same credential-free check against a shared
+// copilot-runtime server: connect, restricted session, tool surface,
+// forbidden tool, deletion confirmed by the server, and a ping afterwards.
+// It never reconciles, so a running Paperlens server's searches are safe.
+func SmokeRemote(ctx context.Context, remote Remote) (version string, err error) {
+	client := sdk.NewClient(&sdk.ClientOptions{
+		Runtime: sdk.TCPConnection{Host: remote.Host, Port: remote.Port, ConnectionToken: remote.Token},
+		Mode:    sdk.ModeEmpty,
+	})
+	if err = client.Start(ctx); err != nil {
+		return "", fmt.Errorf("cannot connect to the shared copilot runtime: %w", err)
+	}
+	defer func() {
+		if stopErr := client.Stop(); stopErr != nil {
+			err = errors.Join(err, errors.New("shared runtime disconnect failed"))
+		}
+	}()
+	status, err := client.GetStatus(ctx)
+	if err != nil {
+		return "", errors.New("runtime protocol handshake failed")
+	}
+	id := checkID()
+	config := sessionConfig(ctx, "", "gpt-5.4", smokeTools{})
+	config.SessionID, config.Name = id, id
+	session, err := client.CreateSession(ctx, config)
+	defer func() {
+		var target cleanupSession
+		if session != nil {
+			target = session
+		}
+		if gone, _ := endRemoteSession(sdkRemote{client}, ctx.Err() != nil, id, target); !gone {
+			err = errors.Join(err, errors.New("runtime-check session deletion was not confirmed by the shared runtime"))
+			return
+		}
+		if step(func(c context.Context) error { _, e := client.Ping(c, "paperlens runtime-check"); return e }) != nil {
+			err = errors.Join(err, errors.New("shared runtime stopped answering after the check"))
+		}
+	}()
+	if err != nil {
+		return "", fmt.Errorf("restricted session creation failed: %w", err)
+	}
+	if err = checkSession(ctx, session); err != nil {
+		return "", err
 	}
 	return status.Version, nil
 }

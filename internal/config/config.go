@@ -4,25 +4,31 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Config contains validated configuration. Secrets must never be logged.
 type Config struct {
 	Listen, Origin, PaperlessURL, PaperlessToken, CopilotToken string
 	Model, ReasoningEffort, CLIPath, StateDir, RuntimeDir      string
-	Demo, AI, LANOnly                                          bool
-	MaxUpload                                                  int64
-	MaxSearches, MaxCandidates, MaxExcerpts, ExcerptChars      int
-	Concurrency, Queue                                         int
-	Deadline                                                   time.Duration
-	UploadTypes                                                []string
-	ExcludedTags                                               []string
+	// Runtime is set when PAPERLENS_COPILOT_RUNTIME_ADDR selects a shared
+	// copilot-runtime server instead of the in-process runtime.
+	Runtime                                               *RemoteRuntime
+	Demo, AI, LANOnly                                     bool
+	MaxUpload                                             int64
+	MaxSearches, MaxCandidates, MaxExcerpts, ExcerptChars int
+	Concurrency, Queue                                    int
+	Deadline                                              time.Duration
+	UploadTypes                                           []string
+	ExcludedTags                                          []string
 }
 
 // Load reads environment variables and optional secret files.
@@ -41,6 +47,9 @@ func Load() (Config, error) {
 		return c, err
 	}
 	if c.CopilotToken, err = secret("COPILOT_GITHUB_TOKEN"); err != nil {
+		return c, err
+	}
+	if c.Runtime, err = Remote(); err != nil {
 		return c, err
 	}
 	values := []struct {
@@ -119,8 +128,12 @@ func Load() (Config, error) {
 	if c.PaperlessToken == "" {
 		return c, errors.New("PAPERLESS_TOKEN or PAPERLESS_TOKEN_FILE is required for a dedicated integration account")
 	}
-	if c.AI && (c.CopilotToken == "" || (c.CLIPath != "" && !filepath.IsAbs(c.CLIPath))) {
-		return c, errors.New("AI requires COPILOT_GITHUB_TOKEN[_FILE]; COPILOT_CLI_PATH, if set, must be absolute; use PAPERLENS_AI=false for keyword-only mode")
+	if c.AI && c.Runtime == nil && (c.CopilotToken == "" || (c.CLIPath != "" && !filepath.IsAbs(c.CLIPath))) {
+		return c, errors.New("AI requires COPILOT_GITHUB_TOKEN[_FILE] or PAPERLENS_COPILOT_RUNTIME_ADDR; COPILOT_CLI_PATH, if set, must be absolute; use PAPERLENS_AI=false for keyword-only mode")
+	}
+	if c.Runtime != nil {
+		// The shared server holds the GitHub credential; never send this one.
+		c.CopilotToken = ""
 	}
 	if raw := os.Getenv("PAPERLENS_UPLOAD_TYPES"); raw != "" {
 		for _, t := range strings.Split(raw, ",") {
@@ -134,6 +147,58 @@ func Load() (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// RemoteRuntime addresses a shared copilot-runtime server. Token is secret.
+type RemoteRuntime struct {
+	Host  string
+	Port  int
+	Token string
+}
+
+// Remote reads PAPERLENS_COPILOT_RUNTIME_ADDR and
+// PAPERLENS_COPILOT_RUNTIME_TOKEN_FILE. Both or neither must be set; neither
+// returns nil, which keeps the in-process runtime.
+func Remote() (*RemoteRuntime, error) {
+	addr, file := os.Getenv("PAPERLENS_COPILOT_RUNTIME_ADDR"), os.Getenv("PAPERLENS_COPILOT_RUNTIME_TOKEN_FILE")
+	if addr == "" && file == "" {
+		return nil, nil
+	}
+	if addr == "" || file == "" {
+		return nil, errors.New("set both PAPERLENS_COPILOT_RUNTIME_ADDR and PAPERLENS_COPILOT_RUNTIME_TOKEN_FILE, or neither for the in-process runtime")
+	}
+	host, rawPort, err := net.SplitHostPort(addr)
+	if err != nil || !validHost(host) {
+		return nil, errors.New("PAPERLENS_COPILOT_RUNTIME_ADDR must be host:port without a scheme or path")
+	}
+	port, err := strconv.Atoi(rawPort)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, errors.New("PAPERLENS_COPILOT_RUNTIME_ADDR port must be from 1 through 65535")
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil, errors.New("cannot read PAPERLENS_COPILOT_RUNTIME_TOKEN_FILE")
+	}
+	if len(b) > 16384 {
+		return nil, errors.New("PAPERLENS_COPILOT_RUNTIME_TOKEN_FILE too large")
+	}
+	token := strings.TrimSpace(string(b))
+	if token == "" {
+		return nil, errors.New("PAPERLENS_COPILOT_RUNTIME_TOKEN_FILE is empty")
+	}
+	return &RemoteRuntime{Host: host, Port: port, Token: token}, nil
+}
+
+// validHost mirrors the SDK's TCP host rules, which panic rather than fail.
+func validHost(host string) bool {
+	if host == "" || strings.ContainsAny(host, "/\\?#@[]") || strings.ContainsFunc(host, unicode.IsSpace) {
+		return false
+	}
+	if strings.Contains(host, ":") {
+		a, err := netip.ParseAddr(host)
+		return err == nil && a.Is6()
+	}
+	return true
 }
 
 func origin(raw string) (*url.URL, error) {

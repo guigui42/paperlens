@@ -299,6 +299,8 @@ func (e *Engine) Run(ctx context.Context, query string, f paperless.Filters, key
 			switch {
 			case errors.Is(agentErr, ErrAIDisabled):
 				out.Notice = ErrAIDisabled.Error() + ". Showing keyword results."
+			case errors.Is(agentErr, ErrAIUnavailable):
+				out.Notice = ErrAIUnavailable.Error() + ". Showing keyword results."
 			case errors.Is(agentErr, ErrAITeardown):
 				out.Notice = ErrAITeardown.Error() + ". A new search can use AI."
 			}

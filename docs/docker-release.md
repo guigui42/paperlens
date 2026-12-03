@@ -66,8 +66,8 @@ no `build:` section, so Komodo does not need the Go toolchain or Copilot CLI.
 - Keep both tmpfs mounts: `/runtime` needs `exec` because the bundled runtime
   library is extracted and loaded there (about 210 MB); `/tmp` is `noexec` and
   holds temporary uploads. Both mounts are RAM-backed.
-- If the Copilot runtime hangs or its cleanup can't be verified, Paperlens
-  exits non-zero so Docker restarts it. Keep a restart policy such as
+- If the in-process Copilot runtime hangs or its cleanup can't be verified,
+  Paperlens exits non-zero so Docker restarts it. Keep a restart policy such as
   `unless-stopped`; Docker does not restart containers that are merely
   unhealthy.
 - Keep UID/GID 10001, the read-only root, dropped capabilities, health check and
@@ -76,6 +76,55 @@ no `build:` section, so Komodo does not need the Go toolchain or Copilot CLI.
 
 No Komodo resource or household deployment is created by the release workflow.
 This file is preparation for a later deployment.
+
+## Shared remote runtime (opt-in)
+
+Instead of loading its own runtime, Paperlens can attach to a shared
+`copilot-runtime --server` on the same Docker host (see the
+[README](../README.md#shared-remote-runtime-optional) for behaviour and
+trade-offs). The release Compose file stays in-process; add remote mode with an
+override file so the in-process setup remains the rollback path:
+
+```yaml
+# compose.remote.yaml, used as: docker compose -f compose.release.yaml -f compose.remote.yaml up -d
+services:
+  paperlens:
+    environment:
+      PAPERLENS_COPILOT_RUNTIME_ADDR: copilot-runtime:4321
+      PAPERLENS_COPILOT_RUNTIME_TOKEN_FILE: /run/secrets/copilot_runtime_token
+    secrets:
+      - copilot_runtime_token
+    networks: [default, copilot-rpc]
+networks:
+  copilot-rpc:
+    external: true
+secrets:
+  copilot_runtime_token:
+    file: ${COPILOT_RUNTIME_TOKEN_PATH:?Set the connection token file path}
+```
+
+- The token file holds the server's `COPILOT_CONNECTION_TOKEN`: mode `0600`,
+  readable by UID 10001, outside Git, like the other secrets.
+- Keep `copilot_token` configured. It is not sent in remote mode, but keeps the
+  in-process rollback working without a credential change.
+- The server must run runtime **1.0.119**, the version this image pins. Upgrade
+  the server and Paperlens in the same window (server first); a mismatch fails
+  on connect and Paperlens keeps AI off until it can reconcile.
+- The `/runtime` tmpfs stays empty in remote mode (no extraction); keeping the
+  mount costs nothing and keeps rollback a one-line change.
+- A runtime outage does not restart Paperlens: AI turns off, keyword search
+  keeps serving, and AI returns by itself after the server is back and leftover
+  `paperlens-*` sessions are removed. If the log says an operator must restart
+  `copilot-runtime`, do that; Paperlens recovers without a redeploy.
+- Check after deploying:
+
+```sh
+docker compose exec paperlens paperlens health          # ok + ai: enabled (remote runtime)
+docker compose exec paperlens paperlens runtime-check   # Copilot runtime 1.0.119 at copilot-runtime:4321: ...
+```
+
+Rollback: drop the override (or unset both variables) and redeploy. Paperlens
+loads its bundled runtime again.
 
 ## Updates and rollback
 

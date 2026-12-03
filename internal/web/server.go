@@ -41,6 +41,18 @@ type Server struct {
 	uploadSlots chan struct{}
 	sw          []byte
 }
+
+// aiState reports whether AI is usable. It is informational: health and
+// readiness never depend on it.
+func (s *Server) aiState() string {
+	if s.jobs != nil && s.jobs.engine != nil {
+		if st, ok := s.jobs.engine.Agent.(interface{ AIState() string }); ok {
+			return st.AIState()
+		}
+	}
+	return "off"
+}
+
 type page struct {
 	Title, CSRF, Query, Error, Nonce string
 	Demo, AI, UploadEnabled          bool
@@ -121,7 +133,7 @@ func (s *Server) BeginShutdown() { s.jobs.beginShutdown() }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.home)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\nai: " + s.aiState() + "\n")) })
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("POST /search", s.startSearch)
 	mux.HandleFunc("GET /jobs/{id}", s.poll)

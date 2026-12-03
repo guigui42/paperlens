@@ -36,3 +36,12 @@ jobs:
         run: |
           docker build --target build -t paperlens-build:ci .
           docker run --rm -e PAPERLENS_TEST_RUNTIME=1 paperlens-build:ci go test -count=1 -run SharedRuntime ./internal/copilot
+  remote-runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+      - name: Remote mode against the official copilot-runtime server (credential-free)
+        run: bash scripts/remote-runtime-test.sh
