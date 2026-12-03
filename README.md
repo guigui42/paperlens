@@ -282,10 +282,11 @@ shared runtime. Empty-mode defaults, an explicit allowlist, runtime tool-list
 verification, pre-tool hooks and denied permission requests prohibit
 shell/filesystem/web/MCP/delegation. After a search the session is disconnected
 (aborted first on cancellation) and its directory, including the transcript, is
-removed and verified gone. Recoverable teardown errors are logged by stage
-without raw error payloads and affect only that search. A teardown that hangs
-or whose state cannot be verified as removed marks AI unavailable and makes
-Paperlens drain and **exit**, so Docker restarts it. A background ping does the
+removed and verified gone. Teardown errors are logged by stage without raw
+error payloads. A failed abort followed by a confirmed disconnect affects only
+that search. A disconnect that fails or hangs, or state that cannot be verified
+as removed, marks AI unavailable and makes Paperlens drain and **exit**
+non-zero, so Docker restarts it. A background ping does the
 same after three consecutive failures. Paperlens chooses each session ID before
 creating it; a session whose creation never returned is reaped by the runtime's
 5-minute idle timeout. A dedicated runtime root is exclusively locked before

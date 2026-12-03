@@ -49,38 +49,65 @@ func fatalCounter(a *Agent) *atomic.Int32 {
 	return &n
 }
 
-func TestRecoverableSessionErrorsDoNotDisableAI(t *testing.T) {
+func TestFailedAbortWithConfirmedDisconnectIsRecoverable(t *testing.T) {
 	sensitive := errors.New("PRIVATE_SYNTHETIC_DIAGNOSTIC")
-	for _, stage := range []string{"abort", "disconnect"} {
-		t.Run(stage, func(t *testing.T) {
-			var logs bytes.Buffer
-			old := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-			defer slog.SetDefault(old)
-			session := teardownSession{}
-			if stage == "abort" {
-				session.abortErr = sensitive
-			} else {
-				session.detachErr = sensitive
-			}
-			dir, state := searchDir(t)
-			a := &Agent{}
-			fatal := fatalCounter(a)
-			err := a.cleanupSession(true, dir, state, session, time.Second)
-			if !errors.Is(err, search.ErrAITeardown) || a.unhealthy.Load() || fatal.Load() != 0 {
-				t.Fatal(err)
-			}
-			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-				t.Fatal("state survived cleanup")
-			}
-			if strings.Contains(logs.String(), sensitive.Error()) || !strings.Contains(logs.String(), stage) {
-				t.Fatal("unsafe or missing teardown diagnostics")
-			}
-			dir, state = searchDir(t)
-			if err = a.cleanupSession(false, dir, state, nil, time.Second); err != nil || a.unhealthy.Load() {
-				t.Fatal("subsequent cleanup did not recover", err)
-			}
-		})
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+	dir, state := searchDir(t)
+	a := &Agent{}
+	fatal := fatalCounter(a)
+	err := a.cleanupSession(true, dir, state, teardownSession{abortErr: sensitive}, time.Second)
+	if !errors.Is(err, search.ErrAITeardown) || a.Failed() || fatal.Load() != 0 {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("state survived cleanup")
+	}
+	if strings.Contains(logs.String(), sensitive.Error()) || !strings.Contains(logs.String(), "abort") {
+		t.Fatal("unsafe or missing teardown diagnostics")
+	}
+	dir, state = searchDir(t)
+	if err = a.cleanupSession(false, dir, state, nil, time.Second); err != nil || a.Failed() {
+		t.Fatal("subsequent cleanup did not recover", err)
+	}
+}
+
+func TestFailedDisconnectExits(t *testing.T) {
+	dir, state := searchDir(t)
+	a := &Agent{}
+	fatal := fatalCounter(a)
+	err := a.cleanupSession(false, dir, state, teardownSession{detachErr: errors.New("synthetic")}, time.Second)
+	if !errors.Is(err, search.ErrAIDisabled) || !a.Failed() {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return fatal.Load() == 1 })
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("transcript left behind after a failed disconnect")
+	}
+}
+
+func TestStartWaitHonoursCallerContext(t *testing.T) {
+	a := &Agent{}
+	if err := a.lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer a.unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Start(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("a search waiting behind a hung start ignored its own deadline")
 	}
 }
 

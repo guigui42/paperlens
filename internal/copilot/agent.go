@@ -45,7 +45,8 @@ type Agent struct {
 	mu            sync.Mutex
 	model         *modelEntry
 	effortWarning sync.Once
-	sharedMu      sync.Mutex
+	lockOnce      sync.Once
+	sharedLock    chan struct{}
 	shared        *sdk.Client
 	stopWatch     chan struct{}
 	watchDone     chan struct{}

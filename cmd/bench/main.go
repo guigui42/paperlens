@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -241,8 +242,10 @@ func main() {
 		}
 		start := time.Now()
 		o, err := engine.Run(c, queries[qi].q, paperless.Filters{}, false, nil)
+		// Only a search the timer actually interrupted counts as cancelled.
+		cancelled := cancelIt && err != nil && errors.Is(c.Err(), context.Canceled)
 		r := record{Label: *label, Phase: phase, Query: qi, TotalMS: time.Since(start).Milliseconds(), Mode: o.Mode, Notice: o.Notice,
-			Inference: o.Usage.Inference, Calls: o.Usage.Calls, Credits: o.Usage.Credits(), Cancelled: cancelIt}
+			Inference: o.Usage.Inference, Calls: o.Usage.Calls, Credits: o.Usage.Credits(), Cancelled: cancelled}
 		if err != nil {
 			r.Err = err.Error()
 		}

@@ -46,7 +46,7 @@ func main() {
 		os.Exit(1)
 	}
 }
-func run() error {
+func run() (err error) {
 	c, err := config.Load()
 	if err != nil {
 		return err
@@ -66,9 +66,15 @@ func run() error {
 	if err := agent.Prepare(); err != nil {
 		return err
 	}
+	// Runs last, after searches have drained, so a runtime failure during the
+	// drain or an unclean stop still yields a non-zero exit.
 	defer func() {
-		if err := agent.Close(); err != nil {
+		if closeErr := agent.Close(); closeErr != nil {
 			slog.Error("runtime ownership release failed")
+			err = errors.Join(err, errors.New("copilot runtime did not stop cleanly"))
+		}
+		if agent.Failed() && err == nil {
+			err = errors.New("copilot runtime failure; exiting so the container restarts")
 		}
 	}()
 	if c.AI && !c.Demo {

@@ -83,11 +83,31 @@ func (a *Agent) processEnv() error {
 	return os.Unsetenv("COPILOT_CLI_PATH")
 }
 
+// lock serialises runtime start and stop. A search waiting behind a slow
+// start gives up when its own context ends.
+func (a *Agent) lock(ctx context.Context) error {
+	a.lockOnce.Do(func() { a.sharedLock = make(chan struct{}, 1) })
+	select {
+	case a.sharedLock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (a *Agent) unlock() { <-a.sharedLock }
+
+// Failed reports whether the runtime was declared untrustworthy.
+func (a *Agent) Failed() bool { return a.unhealthy.Load() }
+
 // Start loads the shared in-process runtime once. Warm calls it at boot; a
-// search calls it again only if that failed.
+// search calls it again only if that failed. A start is bounded by the
+// caller's context: the SDK returns when it ends and disposes the runtime.
 func (a *Agent) Start(ctx context.Context) (*sdk.Client, error) {
-	a.sharedMu.Lock()
-	defer a.sharedMu.Unlock()
+	if err := a.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer a.unlock()
 	if a.shared != nil {
 		return a.shared, nil
 	}
@@ -115,8 +135,10 @@ func (a *Agent) Start(ctx context.Context) (*sdk.Client, error) {
 
 // Stop unloads the shared runtime at shutdown, bounded on the wall clock.
 func (a *Agent) Stop() error {
-	a.sharedMu.Lock()
-	defer a.sharedMu.Unlock()
+	if err := a.lock(context.Background()); err != nil {
+		return err
+	}
+	defer a.unlock()
 	if a.shared == nil {
 		return nil
 	}
