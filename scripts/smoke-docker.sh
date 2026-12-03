@@ -33,14 +33,13 @@ if test "$ready" != true; then
   exit 1
 fi
 test "$(docker exec "$name" id -u)" = 10001
-cli_version="$(docker exec "$name" /opt/copilot/copilot --version)"
-printf '%s\n' "$cli_version"
-grep -Fq 'GitHub Copilot CLI 1.0.109.' <<< "$cli_version"
-docker exec "$name" paperlens runtime-check
+check="$(docker exec "$name" paperlens runtime-check)"
+printf '%s\n' "$check"
+grep -Fq 'Copilot runtime 1.0.119:' <<< "$check"
 docker exec "$name" paperlens health
 port="$(docker port "$name" 8080/tcp | cut -d: -f2)"
 curl --fail --silent --show-error -H 'Host: localhost:8080' "http://127.0.0.1:$port/readyz"
-docker exec "$name" sh -c 'test -z "$(find /runtime/jobs -mindepth 1 ! -name .paperlens-runtime.lock -print -quit)"'
+docker exec "$name" sh -c 'test -z "$(find /runtime/jobs -mindepth 1 -maxdepth 1 -name "search-*" -print -quit)"'
 docker stop --time 45 "$name" >/dev/null
 test "$(docker inspect --format '{{.State.ExitCode}}' "$name")" = 0
 echo "non-root, read-only filesystem, readiness, restricted runtime and cleanup smoke passed"

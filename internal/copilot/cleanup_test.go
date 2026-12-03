@@ -8,12 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/guigui42/paperlens/internal/search"
+	sdk "github.com/microsoft/copilot-sdk/go/v2"
 )
 
 type teardownSession struct {
@@ -29,57 +29,45 @@ func (s teardownSession) Disconnect() error {
 	return s.detachErr
 }
 
-type teardownClient struct {
-	deleteErr, stopErr error
-	stopped            bool
-	force              func()
-	forced             atomic.Bool
-	blockedStop        <-chan struct{}
+// searchDir creates a search directory holding synthetic session state.
+func searchDir(t *testing.T) (dir, state string) {
+	t.Helper()
+	dir = filepath.Join(t.TempDir(), "search-test")
+	state = filepath.Join(dir, "session-state", "paperlens-synthetic")
+	if err := os.MkdirAll(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "events.jsonl"), []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return dir, state
 }
 
-func (c *teardownClient) DeleteSession(context.Context, string) error { return c.deleteErr }
-func (c *teardownClient) Stop() error {
-	if c.blockedStop != nil {
-		<-c.blockedStop
-	}
-	c.stopped = true
-	return c.stopErr
-}
-func (c *teardownClient) ForceStop() {
-	c.forced.Store(true)
-	if c.force != nil {
-		c.force()
-	}
+func fatalCounter(a *Agent) *atomic.Int32 {
+	var n atomic.Int32
+	a.Fatal = func(string) { n.Add(1) }
+	return &n
 }
 
 func TestRecoverableSessionErrorsDoNotDisableAI(t *testing.T) {
 	sensitive := errors.New("PRIVATE_SYNTHETIC_DIAGNOSTIC")
-	for _, stage := range []string{"abort", "disconnect", "delete"} {
+	for _, stage := range []string{"abort", "disconnect"} {
 		t.Run(stage, func(t *testing.T) {
 			var logs bytes.Buffer
 			old := slog.Default()
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 			defer slog.SetDefault(old)
 			session := teardownSession{}
-			client := &teardownClient{}
-			switch stage {
-			case "abort":
+			if stage == "abort" {
 				session.abortErr = sensitive
-			case "disconnect":
+			} else {
 				session.detachErr = sensitive
-			case "delete":
-				client.deleteErr = sensitive
 			}
-			dir := filepath.Join(t.TempDir(), "search-test")
-			if err := os.Mkdir(dir, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte("synthetic"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			agent := &Agent{}
-			err := agent.cleanupRuntime(true, dir, "synthetic", session, client, time.Second)
-			if !errors.Is(err, search.ErrAITeardown) || agent.unhealthy.Load() || !client.stopped {
+			dir, state := searchDir(t)
+			a := &Agent{}
+			fatal := fatalCounter(a)
+			err := a.cleanupSession(true, dir, state, session, time.Second)
+			if !errors.Is(err, search.ErrAITeardown) || a.unhealthy.Load() || fatal.Load() != 0 {
 				t.Fatal(err)
 			}
 			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
@@ -88,79 +76,136 @@ func TestRecoverableSessionErrorsDoNotDisableAI(t *testing.T) {
 			if strings.Contains(logs.String(), sensitive.Error()) || !strings.Contains(logs.String(), stage) {
 				t.Fatal("unsafe or missing teardown diagnostics")
 			}
-			if err = agent.cleanupRuntime(false, dir, "", nil, &teardownClient{}, time.Second); err != nil || agent.unhealthy.Load() {
+			dir, state = searchDir(t)
+			if err = a.cleanupSession(false, dir, state, nil, time.Second); err != nil || a.unhealthy.Load() {
 				t.Fatal("subsequent cleanup did not recover", err)
 			}
 		})
 	}
 }
 
-func TestUnconfirmedStopAndStateRemovalDisableAI(t *testing.T) {
-	t.Run("process", func(t *testing.T) {
-		a := &Agent{}
-		client := &teardownClient{stopErr: errors.New("unconfirmed stop")}
-		err := a.cleanupRuntime(false, filepath.Join(t.TempDir(), "search-test"), "", nil, client, time.Second)
-		if !errors.Is(err, search.ErrAIDisabled) || !a.unhealthy.Load() {
-			t.Fatal(err)
-		}
-		if !client.forced.Load() {
-			t.Fatal("unconfirmed stop did not force-stop the runtime")
-		}
-		_, err = a.Rank(context.Background(), "synthetic", emptyTools{})
-		if !errors.Is(err, search.ErrAIDisabled) {
-			t.Fatal("latched state not surfaced", err)
-		}
-	})
-	t.Run("filesystem", func(t *testing.T) {
-		file := filepath.Join(t.TempDir(), "not-directory")
-		if err := os.WriteFile(file, []byte("synthetic"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		a := &Agent{}
-		err := a.cleanupRuntime(false, filepath.Join(file, "search-test"), "", nil, &teardownClient{}, time.Second)
-		if !errors.Is(err, search.ErrAIDisabled) || !a.unhealthy.Load() {
-			t.Fatal(err)
-		}
-	})
-}
-
-func TestUnresponsiveDisconnectIsBoundedAndFailsClosed(t *testing.T) {
-	release := make(chan struct{})
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
-	defer unblock()
-	client := &teardownClient{force: unblock}
+func TestUnverifiedStateRemovalExits(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "not-directory")
+	if err := os.WriteFile(file, []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	a := &Agent{}
-	done := make(chan error, 1)
-	go func() {
-		done <- a.cleanupRuntime(true, filepath.Join(t.TempDir(), "search-test"), "synthetic", teardownSession{blocked: release}, client, 10*time.Millisecond)
-	}()
-	select {
-	case err := <-done:
-		if !errors.Is(err, search.ErrAIDisabled) || !a.unhealthy.Load() || !client.forced.Load() {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("unresponsive detach blocked indefinitely")
+	fatal := fatalCounter(a)
+	dir := filepath.Join(file, "search-test")
+	err := a.cleanupSession(false, dir, filepath.Join(dir, "session-state", "x"), nil, time.Second)
+	if !errors.Is(err, search.ErrAIDisabled) || !a.unhealthy.Load() {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return fatal.Load() == 1 })
+	if _, err = a.Rank(context.Background(), "synthetic", emptyTools{}); !errors.Is(err, search.ErrAIDisabled) {
+		t.Fatal("latched state not surfaced", err)
+	}
+	a.fail("again")
+	time.Sleep(10 * time.Millisecond)
+	if fatal.Load() != 1 {
+		t.Fatal("Fatal called more than once")
 	}
 }
 
-func TestUnresponsiveStopIsBoundedAndFailsClosed(t *testing.T) {
+func TestUnresponsiveDisconnectIsBoundedAndExits(t *testing.T) {
 	release := make(chan struct{})
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
-	defer unblock()
-	client := &teardownClient{force: unblock, blockedStop: release}
+	defer close(release)
 	a := &Agent{}
-	dir := filepath.Join(t.TempDir(), "search-test")
+	fatal := fatalCounter(a)
+	dir, state := searchDir(t)
 	done := make(chan error, 1)
-	go func() { done <- a.cleanupRuntime(false, dir, "", nil, client, 10*time.Millisecond) }()
+	go func() {
+		done <- a.cleanupSession(true, dir, state, teardownSession{blocked: release}, 10*time.Millisecond)
+	}()
 	select {
 	case err := <-done:
-		if !errors.Is(err, search.ErrAIDisabled) || !client.forced.Load() {
+		if !errors.Is(err, search.ErrAIDisabled) || !a.unhealthy.Load() {
 			t.Fatal(err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("unresponsive stop blocked indefinitely")
+		t.Fatal("unresponsive disconnect blocked indefinitely")
+	}
+	waitFor(t, func() bool { return fatal.Load() == 1 })
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("transcript left behind after a stuck disconnect")
+	}
+}
+
+type fakePinger struct {
+	err   error
+	block chan struct{}
+}
+
+func (p fakePinger) Ping(context.Context, string) (*sdk.PingResponse, error) {
+	if p.block != nil {
+		<-p.block
+	}
+	return &sdk.PingResponse{}, p.err
+}
+
+func TestLivenessExitsAfterConsecutiveFailures(t *testing.T) {
+	every, timeout := livenessEvery, livenessTimeout
+	livenessEvery, livenessTimeout = time.Millisecond, 5*time.Millisecond
+	defer func() { livenessEvery, livenessTimeout = every, timeout }()
+	block := make(chan struct{})
+	defer close(block)
+	if alive(fakePinger{block: block}) {
+		t.Fatal("hung ping counted as alive")
+	}
+	a := &Agent{}
+	fatal := fatalCounter(a)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go a.watch(fakePinger{err: errors.New("synthetic")}, stop, done)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("liveness did not give up")
+	}
+	waitFor(t, func() bool { return fatal.Load() == 1 })
+	if !a.unhealthy.Load() {
+		t.Fatal("AI still enabled after liveness failure")
+	}
+	healthy := &Agent{}
+	fatal = fatalCounter(healthy)
+	stop, done = make(chan struct{}), make(chan struct{})
+	go healthy.watch(fakePinger{}, stop, done)
+	time.Sleep(20 * time.Millisecond)
+	close(stop)
+	<-done
+	if fatal.Load() != 0 || healthy.unhealthy.Load() {
+		t.Fatal("healthy runtime reported as failed")
+	}
+}
+
+func TestProcessEnvKeepsRuntimeInsideItsRoot(t *testing.T) {
+	root := t.TempDir()
+	for k, v := range map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://invalid.example", "GH_TOKEN": "synthetic",
+		"PAPERLESS_TOKEN": "synthetic", "XDG_CACHE_HOME": "/elsewhere", "COPILOT_CLI_PATH": "/elsewhere/copilot", "HOME": "/elsewhere"} {
+		t.Setenv(k, v)
+	}
+	restoreRuntimeEnv(t)
+	a := &Agent{Root: root}
+	if err := a.processEnv(); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"OTEL_EXPORTER_OTLP_ENDPOINT", "GH_TOKEN", "PAPERLESS_TOKEN", "XDG_CACHE_HOME", "COPILOT_CLI_PATH"} {
+		if _, ok := os.LookupEnv(k); ok {
+			t.Fatal("runtime would inherit", k)
+		}
+	}
+	home := filepath.Join(root, homeName)
+	if os.Getenv("HOME") != home || os.Getenv("COPILOT_HOME") != home || os.Getenv("TMPDIR") != filepath.Join(home, "tmp") || os.Getenv("COPILOT_TELEMETRY_DISABLED") != "true" {
+		t.Fatal("runtime environment not confined to the runtime root")
+	}
+}
+
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

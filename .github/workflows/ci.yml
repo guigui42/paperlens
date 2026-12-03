@@ -32,3 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: bash scripts/smoke-docker.sh
+      - name: Shared runtime tests against the bundled runtime
+        run: |
+          docker build --target build -t paperlens-build:ci .
+          docker run --rm -e PAPERLENS_TEST_RUNTIME=1 paperlens-build:ci go test -count=1 -run SharedRuntime ./internal/copilot

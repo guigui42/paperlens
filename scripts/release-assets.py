@@ -137,8 +137,8 @@ def assets(tag, image, digest, revision, amd64, arm64, output):
         "image": image,
         "manifest": digest,
         "platforms": {"linux/amd64": amd64, "linux/arm64": arm64},
-        "copilot_sdk": "1.0.31",
-        "copilot_cli": "1.0.109",
+        "copilot_sdk": "2.0.6",
+        "copilot_runtime": "1.0.119",
     }, indent=2) + "\n")
     (output / "RELEASE.md").write_text(f"""# Paperlens {tag}
 
@@ -157,8 +157,8 @@ Version tags: `{image}:{tag}`, `{image}:{tag[1:]}`, `{image}:{tag[1:].rsplit('.'
 The mutable `latest` tag tracks the newest stable release. Pin the digest above
 for reproducible Komodo deployments and rollback.
 
-The image includes Copilot CLI **1.0.109**, paired with Go SDK **1.0.31**.
-No Copilot CLI install is needed on the Docker host. Supply credentials only at
+The image embeds Copilot runtime **1.0.119**, bundled by Go SDK **2.0.6** and
+loaded in-process. No Copilot CLI install is needed on the Docker host. Supply credentials only at
 runtime through mounted secret files; no household credentials, archive data or
 runtime state are included in this release.
 
@@ -174,7 +174,8 @@ docker compose -f compose.release.yaml up -d
 ```
 
 Keep the named data volume and both tmpfs mounts. The runtime mount needs `exec`
-for the CLI's extracted native addon; upload temporary storage stays `noexec`.
+because the bundled runtime library is extracted and loaded there; upload
+temporary storage stays `noexec`.
 The container runs as UID/GID 10001, which must be able to read the secret files.
 The application has no login: keep it on a LAN/VPN or behind an authenticated
 proxy. The sample binds loopback and performs no household-stack deployment.

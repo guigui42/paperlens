@@ -1,10 +1,10 @@
 # Docker releases and Komodo
 
 Paperlens is distributed as `ghcr.io/guigui42/paperlens` for **Linux amd64 and
-arm64**. The image includes Go's application binary and the checksum-pinned
-**Copilot CLI 1.0.109**, paired with Go SDK **1.0.31**. No Node installation,
-Copilot CLI installation, frontend build or source checkout is required on the
-Docker host.
+arm64**. The image is Go's application binary with the checksum-pinned
+**Copilot runtime 1.0.119** embedded by Go SDK **2.0.6** and loaded in-process.
+No Node installation, Copilot CLI installation, frontend build or source
+checkout is required on the Docker host.
 
 ## Install a release
 
@@ -63,8 +63,13 @@ no `build:` section, so Komodo does not need the Go toolchain or Copilot CLI.
   server. File-backed Compose secrets preserve their host permissions.
 - Keep the `paperlens_data` volume for browser keys and upload receipts. Keep a
   stable Stack/Compose project name across updates so the same volume is reused.
-- Keep both tmpfs mounts: `/runtime` needs `exec` for the CLI's native addon;
-  `/tmp` is `noexec` and holds temporary uploads. Both mounts are RAM-backed.
+- Keep both tmpfs mounts: `/runtime` needs `exec` because the bundled runtime
+  library is extracted and loaded there (about 210 MB); `/tmp` is `noexec` and
+  holds temporary uploads. Both mounts are RAM-backed.
+- If the Copilot runtime hangs or its cleanup can't be verified, Paperlens
+  exits non-zero so Docker restarts it. Keep a restart policy such as
+  `unless-stopped`; Docker does not restart containers that are merely
+  unhealthy.
 - Keep UID/GID 10001, the read-only root, dropped capabilities, health check and
   shutdown grace period. Do not mount your normal Copilot home or Docker socket.
 - If GHCR is private, configure registry pull access on the execution host.

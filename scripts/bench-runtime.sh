@@ -2,11 +2,13 @@
 # Runtime topology benchmark (measurement only, synthetic demo archive, real
 # Copilot inference). Usage:
 #   COPILOT_GITHUB_TOKEN=... scripts/bench-runtime.sh OUT_DIR ITERATIONS "VARIANTS" "BENCH ARGS"
-# VARIANTS are image:label pairs, e.g. "paperlens-bench:v1:v1 paperlens-bench:v2:shared".
+# VARIANTS are image:label pairs. Build the image with `docker build --target
+# bench -t paperlens-bench:v2 .`; its label is "shared". An older build of
+# cmd/bench can be added as another pair for comparison.
 set -euo pipefail
 out="${1:?output directory}"
 iterations="${2:-1}"
-variants="${3:-paperlens-bench:v1:v1 paperlens-bench:v2:shared paperlens-bench:v2:spawned}"
+variants="${3:-paperlens-bench:v2:shared}"
 args="${4:--rounds 2}"
 : "${COPILOT_GITHUB_TOKEN:?set COPILOT_GITHUB_TOKEN}"
 mkdir -p "$out"

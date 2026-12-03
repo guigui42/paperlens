@@ -4,35 +4,26 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
-
-	"github.com/microsoft/copilot-sdk/go/v2/embeddedcli"
 )
 
 const runtimeLockName = ".paperlens-runtime.lock"
 
-// pkgCacheName holds only the CLI's own unpacked, version-pinned package
-// (COPILOT_PKG_CACHE_HOME). Sessions, credentials and transcripts stay in
-// per-search directories that are deleted after every search.
-const pkgCacheName = "pkg-cache"
-
-// homeName is the shared runtime's COPILOT_HOME under the runtime root. Only
-// its extracted bundle (cache) and the runtime's operation locks survive a
-// restart; any session state is an orphan and is removed.
+// homeName is the shared runtime's home under the runtime root. Only the
+// extracted bundle and the runtime's own caches (cache) survive a restart;
+// everything else in it, such as HOME caches and config, is removed.
 const homeName = "home"
 
-var homeKeep = map[string]bool{"cache": true}
-
-const operationLocks = ".session-operation-locks"
+// pkgCacheName is the v0.5.0 CLI package cache, removed on upgrade.
+const pkgCacheName = "pkg-cache"
 
 // Prepare exclusively owns the dedicated runtime root before removing orphan
-// state. It also works without a CLI path for keyword-only startup cleanup.
+// state. It works without a runtime for keyword-only startup cleanup.
 func (a *Agent) Prepare() error {
 	if !filepath.IsAbs(a.Root) || (a.Path != "" && !filepath.IsAbs(a.Path)) {
-		return errors.New("absolute CLI and dedicated runtime paths required")
+		return errors.New("absolute runtime paths required")
 	}
 	if a.owner != nil {
 		return errors.New("runtime root is already owned by this agent")
@@ -55,22 +46,20 @@ func (a *Agent) Prepare() error {
 	entries, err := os.ReadDir(a.Root)
 	if err == nil {
 		for _, entry := range entries {
-			if entry.Name() == runtimeLockName || (entry.Name() == pkgCacheName && entry.IsDir()) {
+			name := entry.Name()
+			switch {
+			case name == runtimeLockName:
 				continue
-			}
-			if entry.Name() == homeName && entry.IsDir() {
-				if sweepErr := sweepHome(filepath.Join(a.Root, homeName)); sweepErr != nil {
-					err = sweepErr
-					break
+			case name == homeName && entry.IsDir():
+				err = sweepHome(filepath.Join(a.Root, homeName))
+			case strings.HasPrefix(name, "search-") || (name == pkgCacheName && entry.IsDir()):
+				if os.RemoveAll(filepath.Join(a.Root, name)) != nil {
+					err = errors.New("cannot clean previous Copilot runtime state")
 				}
-				continue
-			}
-			if !strings.HasPrefix(entry.Name(), "search-") {
+			default:
 				err = errors.New("runtime directory contains non-Paperlens files; choose an empty dedicated directory")
-				break
 			}
-			if removeErr := os.RemoveAll(filepath.Join(a.Root, entry.Name())); removeErr != nil {
-				err = errors.New("cannot clean previous Copilot runtime state")
+			if err != nil {
 				break
 			}
 		}
@@ -81,33 +70,17 @@ func (a *Agent) Prepare() error {
 	return nil
 }
 
-// sweepHome removes everything in the shared home except the extracted bundle
-// and, inside session-state, the runtime's own operation locks.
+// sweepHome removes everything in the shared home except its cache.
 func sweepHome(home string) error {
 	entries, err := os.ReadDir(home)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		path := filepath.Join(home, entry.Name())
-		if homeKeep[entry.Name()] {
+		if entry.Name() == "cache" && entry.IsDir() {
 			continue
 		}
-		if entry.Name() == "session-state" && entry.IsDir() {
-			states, err := os.ReadDir(path)
-			if err != nil {
-				return err
-			}
-			for _, state := range states {
-				if state.Name() != operationLocks {
-					if err := os.RemoveAll(filepath.Join(path, state.Name())); err != nil {
-						return errors.New("cannot clean previous Copilot session state")
-					}
-				}
-			}
-			continue
-		}
-		if err := os.RemoveAll(path); err != nil {
+		if os.RemoveAll(filepath.Join(home, entry.Name())) != nil {
 			return errors.New("cannot clean previous Copilot runtime state")
 		}
 	}
@@ -115,42 +88,15 @@ func sweepHome(home string) error {
 }
 
 // Warm loads the shared runtime at boot, extracting the bundle on first use,
-// so the first search does not pay for it. A spawned agent with an external
-// CLI unpacks that CLI's package into the shared cache instead.
+// so the first search does not pay for it.
 func (a *Agent) Warm(ctx context.Context) error {
-	if a.owner == nil {
-		return errors.New("prepared runtime required")
-	}
-	if !a.Spawned {
-		_, err := a.Start(ctx)
-		return err
-	}
-	if err := a.processEnv(); err != nil {
-		return err
-	}
-	if a.Path == "" {
-		if embeddedcli.Path() == "" {
-			return errors.New("bundled Copilot runtime unavailable")
-		}
-		return nil
-	}
-	if !filepath.IsAbs(a.Path) {
-		return errors.New("absolute CLI path required")
-	}
-	dir, err := os.MkdirTemp(a.Root, "search-warm-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	cmd := exec.CommandContext(ctx, a.Path, "--version")
-	cmd.Env = a.env(dir)
-	cmd.Dir = dir
-	return cmd.Run()
+	_, err := a.Start(ctx)
+	return err
 }
 
 // Close stops the shared runtime and releases runtime ownership after all
-// sessions have finished. The lock
-// file remains in place so competing processes always lock the same inode.
+// sessions have finished. The lock file remains in place so competing
+// processes always lock the same inode.
 func (a *Agent) Close() error {
 	stopErr := a.Stop()
 	if a.owner == nil {

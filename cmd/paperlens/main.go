@@ -26,11 +26,12 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "runtime-check" {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := copilot.Smoke(ctx, os.Getenv("COPILOT_CLI_PATH")); err != nil {
+		version, err := copilot.Smoke(ctx, os.Getenv("COPILOT_CLI_PATH"))
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Println("restricted SDK/runtime handshake and cleanup passed; no model inference")
+		fmt.Printf("Copilot runtime %s: restricted SDK/runtime handshake and cleanup passed; no model inference\n", version)
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "health" {
@@ -52,7 +53,16 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	agent := &copilot.Agent{Path: c.CLIPath, Token: c.CopilotToken, Model: c.Model, Effort: c.ReasoningEffort, Root: c.RuntimeDir}
+	// A shared runtime that can't be trusted can't be restarted in-process;
+	// the server drains and exits non-zero so the container restarts.
+	fatal := make(chan string, 1)
+	agent := &copilot.Agent{Path: c.CLIPath, Token: c.CopilotToken, Model: c.Model, Effort: c.ReasoningEffort, Root: c.RuntimeDir,
+		Fatal: func(reason string) {
+			select {
+			case fatal <- reason:
+			default:
+			}
+		}}
 	if err := agent.Prepare(); err != nil {
 		return err
 	}
@@ -64,7 +74,7 @@ func run() error {
 	if c.AI && !c.Demo {
 		warm, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		if err := agent.Warm(warm); err != nil {
-			slog.Warn("copilot package cache warm-up failed; searches will unpack the CLI themselves")
+			slog.Warn("copilot runtime did not load at startup; searches will retry")
 		}
 		cancel()
 	}
@@ -110,6 +120,7 @@ func run() error {
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(listener) }()
 	slog.Info("Paperlens listening", "demo", c.Demo, "ai", c.AI)
+	var exitErr error
 	select {
 	case err := <-done:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -117,15 +128,27 @@ func run() error {
 		}
 		return nil
 	case <-ctx.Done():
+	case reason := <-fatal:
+		exitErr = fmt.Errorf("copilot runtime failure (%s); exiting so the container restarts", reason)
 	}
+	// Draining searches and stopping the runtime must not outlive the
+	// container's stop grace period, whatever blocks.
+	time.AfterFunc(shutdownDeadline, func() {
+		slog.Error("shutdown exceeded its deadline")
+		os.Exit(1)
+	})
 	app.BeginShutdown()
 	shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdown); err != nil {
-		return errors.Join(err, srv.Close())
+		return errors.Join(exitErr, err, srv.Close())
 	}
-	return nil
+	return exitErr
 }
+
+// shutdownDeadline stays below the compose stop_grace_period of 45 s.
+const shutdownDeadline = 40 * time.Second
+
 func health() error {
 	origin := os.Getenv("PAPERLENS_ORIGIN")
 	if origin == "" {

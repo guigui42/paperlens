@@ -56,14 +56,13 @@ func runtimeDirs(t *testing.T, root string) []string {
 	return dirs
 }
 
-// TestPinnedRuntimeOverlapCleanup drives the real CLI through Engine.Run and
-// proves an overlapped runtime is released when the search never reaches Rank.
+// TestSharedRuntimeOverlapCleanup drives the real runtime through Engine.Run
+// and proves an overlapped claim is released when the search never reaches
+// Rank, while the shared runtime keeps serving.
 // The model cache is pre-seeded so no credential or network call is needed.
-func TestPinnedRuntimeOverlapCleanup(t *testing.T) {
-	path := os.Getenv("PAPERLENS_TEST_CLI")
-	if path == "" {
-		t.Skip("set PAPERLENS_TEST_CLI for credential-free overlapped runtime checks")
-	}
+func TestSharedRuntimeOverlapCleanup(t *testing.T) {
+	runtimeTest(t)
+	path := os.Getenv("COPILOT_CLI_PATH")
 	paperlessDown := errors.New("synthetic paperless failure")
 	cases := []struct {
 		name   string
@@ -92,7 +91,6 @@ func TestPinnedRuntimeOverlapCleanup(t *testing.T) {
 				if len(runtimeDirs(t, root)) == 0 {
 					t.Error("runtime did not begin during the Paperless query")
 				}
-				// Let the CLI process launch so cancellation interrupts Start.
 				time.Sleep(300 * time.Millisecond)
 				cancel()
 				return ctx.Err()
@@ -110,9 +108,8 @@ func TestPinnedRuntimeOverlapCleanup(t *testing.T) {
 			}
 		}, context.Canceled},
 	}
-	// One root keeps the extracted CLI package warm, as in production.
 	root := t.TempDir()
-	a := &Agent{Path: path, Root: root, Model: "gpt-5.4", Spawned: true}
+	a := &Agent{Path: path, Root: root, Model: "gpt-5.4", CacheHome: sharedCache()}
 	if err := a.Prepare(); err != nil {
 		t.Fatal(err)
 	}
@@ -139,8 +136,8 @@ func TestPinnedRuntimeOverlapCleanup(t *testing.T) {
 				t.Fatal("abandoned runtime cleanup disabled AI")
 			}
 			if last != nil {
-				if _, err := last.client.Ping(context.Background(), "synthetic overlap check"); err == nil {
-					t.Fatal("abandoned runtime still answers")
+				if _, err := last.client.Ping(context.Background(), "synthetic overlap check"); err != nil {
+					t.Fatal("shared runtime stopped answering after an abandoned search", err)
 				}
 			}
 		})

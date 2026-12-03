@@ -26,21 +26,29 @@ import (
 	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
-// Agent implements the application-owned tool surface on the bundled runtime.
-// By default one in-process runtime is shared and each search is a session on
-// it. Spawned keeps one runtime process per search instead. Path optionally
-// overrides the bundled runtime. Effort is a reasoning effort level; empty
-// leaves the model default.
+// Agent implements the application-owned tool surface on one shared
+// in-process runtime: each search is a session on it, with a private
+// directory removed afterwards. Path optionally overrides the bundled runtime.
+// Effort is a reasoning effort level; empty leaves the model default.
 type Agent struct {
 	Path, Token, Model, Root, Effort string
-	Spawned                          bool
-	unhealthy                        atomic.Bool
-	owner                            *os.File
-	mu                               sync.Mutex
-	model                            *modelEntry
-	effortWarning                    sync.Once
-	sharedMu                         sync.Mutex
-	shared                           *sdk.Client
+	// CacheHome is where the bundled runtime is extracted; empty uses the
+	// runtime's own home. runtime-check points it at the server's copy.
+	CacheHome string
+	// Fatal is called once, on its own goroutine, when the shared runtime can
+	// no longer be trusted. The process should drain and exit non-zero so the
+	// container is restarted.
+	Fatal         func(reason string)
+	unhealthy     atomic.Bool
+	fatalOnce     sync.Once
+	owner         *os.File
+	mu            sync.Mutex
+	model         *modelEntry
+	effortWarning sync.Once
+	sharedMu      sync.Mutex
+	shared        *sdk.Client
+	stopWatch     chan struct{}
+	watchDone     chan struct{}
 }
 
 // modelTTL bounds how long a listed model is reused. The cache is capability
@@ -99,87 +107,8 @@ func (a *Agent) effortFor(entry modelEntry) string {
 	return ""
 }
 
-func (a *Agent) env(dir string) []string {
-	return []string{
-		"HOME=" + dir, "XDG_CONFIG_HOME=" + dir, "XDG_CACHE_HOME=" + dir,
-		"TMPDIR=" + dir, "PATH=/usr/bin:/bin", "COPILOT_GITHUB_TELEMETRY_DISABLED=true", "COPILOT_TELEMETRY_DISABLED=true",
-		"COPILOT_RUNTIME_PROCESS_FILE_LOGGING=0", "COPILOT_PKG_CACHE_HOME=" + filepath.Join(a.Root, pkgCacheName),
-	}
-}
-
-// home is the shared runtime's COPILOT_HOME. It also holds the extracted
-// bundle (cache/copilot-sdk) and per-session state (session-state/<id>).
-func (a *Agent) home() string { return filepath.Join(a.Root, homeName) }
-
-func (a *Agent) options(runtime sdk.RuntimeConnection) *sdk.ClientOptions {
-	return &sdk.ClientOptions{
-		Runtime: runtime, Mode: sdk.ModeEmpty,
-		GitHub:        sdk.ClientGitHubOptions{Token: a.Token, UseLoggedInUser: sdk.Bool(false)},
-		Observability: sdk.ClientObservabilityOptions{LogLevel: "none"},
-	}
-}
-
-// spawnedClient owns one runtime process with a private home (Option B).
-func (a *Agent) spawnedClient(dir string) *sdk.Client {
-	return sdk.NewClient(a.options(sdk.SpawnedStdioConnection{Path: a.Path, Env: a.env(dir), BaseDirectory: dir, WorkingDirectory: dir}))
-}
-
-// processEnv sets the variables an in-process runtime reads from the shared
-// process environment: it has no child environment of its own.
-func (a *Agent) processEnv() error {
-	for k, v := range map[string]string{
-		"COPILOT_HOME": a.home(), "COPILOT_GITHUB_TELEMETRY_DISABLED": "true", "COPILOT_TELEMETRY_DISABLED": "true",
-		"COPILOT_RUNTIME_PROCESS_FILE_LOGGING": "0",
-	} {
-		if err := os.Setenv(k, v); err != nil {
-			return err
-		}
-	}
-	if a.Path != "" {
-		return os.Setenv("COPILOT_CLI_PATH", a.Path)
-	}
-	return os.Unsetenv("COPILOT_CLI_PATH")
-}
-
-// Start loads the shared in-process runtime once. It is called at boot and
-// lazily by the first search; Spawned agents have nothing to start.
-func (a *Agent) Start(ctx context.Context) (*sdk.Client, error) {
-	if a.Spawned {
-		return nil, nil
-	}
-	a.sharedMu.Lock()
-	defer a.sharedMu.Unlock()
-	if a.shared != nil {
-		return a.shared, nil
-	}
-	if a.owner == nil {
-		return nil, errors.New("runtime root must be prepared before start")
-	}
-	if err := a.processEnv(); err != nil {
-		return nil, err
-	}
-	client := sdk.NewClient(a.options(sdk.InProcessConnection{BaseDirectory: a.home(), SessionIdleTimeoutSeconds: 300}))
-	if err := client.Start(ctx); err != nil {
-		return nil, err
-	}
-	a.shared = client
-	return client, nil
-}
-
-// Stop unloads the shared runtime at shutdown.
-func (a *Agent) Stop() error {
-	a.sharedMu.Lock()
-	defer a.sharedMu.Unlock()
-	if a.shared == nil {
-		return nil
-	}
-	err := a.shared.Stop()
-	a.shared = nil
-	return err
-}
-
 // sessionID is chosen by Paperlens before creation, so a failed or abandoned
-// create can still be deleted and checked on disk.
+// create still has a known state path to remove and check.
 func sessionID() string {
 	b := make([]byte, 12)
 	if _, err := rand.Read(b); err != nil {
@@ -345,7 +274,7 @@ Use {"results":[]} when no supplied evidence answers the query. No prose, markdo
 type timing struct {
 	mu                                      sync.Mutex
 	start, models, session, inference, done time.Duration
-	modelCached, shared                     bool
+	modelCached                             bool
 	promptChars, modelCalls, toolCalls      int
 	inputTokens, outputTokens, reasoning    int64
 }
@@ -353,26 +282,24 @@ type timing struct {
 func (t *timing) log(model string, overlap, ranked bool, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	slog.Info("copilot timing", "model", model, "shared", t.shared, "failed", err != nil, "overlap", overlap, "ranked", ranked, "start_ms", t.start.Milliseconds(), "models_ms", t.models.Milliseconds(),
+	slog.Info("copilot timing", "model", model, "failed", err != nil, "overlap", overlap, "ranked", ranked, "start_ms", t.start.Milliseconds(), "models_ms", t.models.Milliseconds(),
 		"models_cached", t.modelCached, "session_ms", t.session.Milliseconds(), "inference_ms", t.inference.Milliseconds(), "cleanup_ms", t.done.Milliseconds(),
 		"prompt_chars", t.promptChars, "model_calls", t.modelCalls, "tool_calls", t.toolCalls, "input_tokens", t.inputTokens, "output_tokens", t.outputTokens, "reasoning_tokens", t.reasoning)
 }
 
-// run is one search's runtime claim. It owns its temp directory, its session
-// ID and, when Spawned, its runtime process until release, which happens
-// exactly once.
+// run is one search's claim on the shared runtime. It owns its directory and
+// session ID until release, which happens exactly once.
 type run struct {
 	a       *Agent
 	dir, id string
 	client  *sdk.Client
-	owned   bool
 	entry   modelEntry
 	overlap bool
 	claimed atomic.Bool
 	stats   timing
 }
 
-// Rank claims a runtime, verifies model availability, and deletes local state.
+// Rank claims the runtime, verifies model availability, and deletes local state.
 func (a *Agent) Rank(ctx context.Context, query string, t search.Tools) (search.Ranking, error) {
 	r, err := a.begin(ctx, false)
 	if err != nil {
@@ -381,8 +308,9 @@ func (a *Agent) Rank(ctx context.Context, query string, t search.Tools) (search.
 	return r.Rank(ctx, query, t)
 }
 
-// Begin claims a runtime and verifies model availability before the search
-// request exists, so start-up can overlap the original Paperless query.
+// Begin claims the runtime and verifies model availability before the search
+// request exists, so the first search's runtime load and model listing can
+// overlap the original Paperless query.
 func (a *Agent) Begin(ctx context.Context) (search.Run, error) {
 	r, err := a.begin(ctx, true)
 	if err != nil {
@@ -395,8 +323,7 @@ func (a *Agent) begin(ctx context.Context, overlap bool) (r *run, err error) {
 	if a.unhealthy.Load() {
 		return nil, search.ErrAIDisabled
 	}
-	r = &run{a: a, overlap: overlap, owned: a.Spawned, id: sessionID()}
-	r.stats.shared = !a.Spawned
+	r = &run{a: a, overlap: overlap, id: sessionID()}
 	defer func() {
 		if err != nil {
 			if r.dir != "" {
@@ -413,13 +340,7 @@ func (a *Agent) begin(ctx context.Context, overlap bool) (r *run, err error) {
 		return r, search.ErrAIRuntime
 	}
 	mark := time.Now()
-	if r.owned {
-		r.client = a.spawnedClient(r.dir)
-		err = r.client.Start(ctx)
-	} else {
-		r.client, err = a.Start(ctx)
-	}
-	if err != nil {
+	if r.client, err = a.Start(ctx); err != nil {
 		return r, search.ErrAIRuntime
 	}
 	r.stats.start = time.Since(mark)
@@ -440,31 +361,21 @@ func (a *Agent) begin(ctx context.Context, overlap bool) (r *run, err error) {
 	return r, nil
 }
 
-// release tears the search down with fail-closed checks: a spawned runtime is
-// stopped, a shared runtime's session is deleted and its state verified gone.
+// release ends the search's session and verifies its state is gone.
 func (r *run) release(cancelled bool, session *sdk.Session) error {
 	var target cleanupSession
 	if session != nil {
 		target = session
 	}
 	mark := time.Now()
-	var err error
-	if r.owned {
-		var id string
-		if session != nil {
-			id = session.SessionID
-		}
-		err = r.a.cleanupRuntime(cancelled, r.dir, id, target, r.client, 30*time.Second)
-	} else {
-		err = r.a.cleanupSession(cancelled, r.dir, filepath.Join(r.dir, "session-state", r.id), target, 10*time.Second)
-	}
+	err := r.a.cleanupSession(cancelled, r.dir, filepath.Join(r.dir, "session-state", r.id), target, teardownTimeout)
 	r.stats.mu.Lock()
 	r.stats.done = time.Since(mark)
 	r.stats.mu.Unlock()
 	return err
 }
 
-// Close releases a runtime that was never ranked; after Rank it does nothing.
+// Close releases a claim that was never ranked; after Rank it does nothing.
 func (r *run) Close() (err error) {
 	if !r.claimed.CompareAndSwap(false, true) {
 		return nil
@@ -474,7 +385,7 @@ func (r *run) Close() (err error) {
 	return err
 }
 
-// Rank runs one restricted session and always releases the runtime.
+// Rank runs one restricted session and always releases it.
 func (r *run) Rank(ctx context.Context, query string, t search.Tools) (ranking search.Ranking, err error) {
 	if !r.claimed.CompareAndSwap(false, true) {
 		return ranking, search.ErrAIRuntime
@@ -487,8 +398,8 @@ func (r *run) Rank(ctx context.Context, query string, t search.Tools) (ranking s
 			err = cleanErr
 		}
 	}()
-	// An overlapped runtime may have started before another search latched
-	// the fail-closed state; never open a session after it.
+	// An overlapped claim may predate another search latching the fail-closed
+	// state; never open a session after it.
 	if a.unhealthy.Load() {
 		return ranking, search.ErrAIDisabled
 	}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/guigui42/paperlens/internal/paperless"
 	"github.com/guigui42/paperlens/internal/search"
@@ -29,27 +28,31 @@ func (smokeTools) Excerpt(context.Context, int) (search.Evidence, error) {
 }
 
 // Smoke checks the bundled (or overridden) runtime without credentials or a
-// model request, in its own root so a running server's state is untouched.
-func Smoke(ctx context.Context, path string) (err error) {
+// model request and returns its version. It uses its own root, so a running
+// server's state is untouched, but reuses the server's extracted bundle.
+func Smoke(ctx context.Context, path string) (version string, err error) {
 	if path != "" && !filepath.IsAbs(path) {
-		return errors.New("absolute COPILOT_CLI_PATH required when set")
+		return "", errors.New("absolute COPILOT_CLI_PATH required when set")
 	}
 	parent := os.Getenv("PAPERLENS_RUNTIME_DIR")
 	if parent != "" {
 		if !filepath.IsAbs(parent) {
-			return errors.New("absolute PAPERLENS_RUNTIME_DIR required")
+			return "", errors.New("absolute PAPERLENS_RUNTIME_DIR required")
 		}
 		if err := os.MkdirAll(parent, 0700); err != nil {
-			return err
+			return "", err
 		}
 	}
 	root, err := os.MkdirTemp(parent, "search-check-")
 	if err != nil {
-		return err
+		return "", err
 	}
 	a := &Agent{Path: path, Root: root}
+	if parent != "" {
+		a.CacheHome = filepath.Join(parent, homeName)
+	}
 	if err = a.Prepare(); err != nil {
-		return err
+		return "", errors.Join(err, os.RemoveAll(root))
 	}
 	id := sessionID()
 	dir := filepath.Join(root, "search-smoke")
@@ -61,41 +64,42 @@ func Smoke(ctx context.Context, path string) (err error) {
 			if session != nil {
 				target = session
 			}
-			err = errors.Join(err, a.cleanupSession(ctx.Err() != nil, dir, filepath.Join(dir, "session-state", id), target, 10*time.Second))
+			err = errors.Join(err, a.cleanupSession(ctx.Err() != nil, dir, filepath.Join(dir, "session-state", id), target, teardownTimeout))
 		}
 		err = errors.Join(err, a.Close(), os.RemoveAll(root))
 	}()
 	if err = os.Mkdir(dir, 0700); err != nil {
-		return err
+		return "", err
 	}
 	if client, err = a.Start(ctx); err != nil {
-		return fmt.Errorf("cannot start credential-free smoke runtime: %w", err)
+		return "", fmt.Errorf("cannot start credential-free smoke runtime: %w", err)
 	}
-	if _, err = client.Ping(ctx, "synthetic runtime check"); err != nil {
-		return errors.New("runtime protocol handshake failed")
+	status, err := client.GetStatus(ctx)
+	if err != nil {
+		return "", errors.New("runtime protocol handshake failed")
 	}
 	config := sessionConfig(ctx, dir, "gpt-5.4", smokeTools{})
 	config.SessionID = id
 	session, err = client.CreateSession(ctx, config)
 	if err != nil {
-		return fmt.Errorf("restricted session creation failed: %w", err)
+		return "", fmt.Errorf("restricted session creation failed: %w", err)
 	}
 	if err = verifyToolSurface(ctx, session); err != nil {
-		return err
+		return "", err
 	}
 	result, err := session.RPC.Tools.Execute(ctx, &rpc.ToolsExecuteRequest{Name: "lookup_metadata", Arguments: map[string]any{}})
 	if err != nil {
-		return fmt.Errorf("application tool invocation failed: %w", err)
+		return "", fmt.Errorf("application tool invocation failed: %w", err)
 	}
 	expanded, ok := result.(*rpc.ToolResultExpanded)
 	if !ok || expanded.ResultType != "success" {
-		return errors.New("application tool invocation did not succeed")
+		return "", errors.New("application tool invocation did not succeed")
 	}
 	result, err = session.RPC.Tools.Execute(ctx, &rpc.ToolsExecuteRequest{Name: "bash", Arguments: map[string]any{"command": "printf forbidden-tool"}})
 	if err == nil {
 		if expanded, ok = result.(*rpc.ToolResultExpanded); !ok || expanded.ResultType == "success" {
-			return errors.New("forbidden tool was not rejected")
+			return "", errors.New("forbidden tool was not rejected")
 		}
 	}
-	return nil
+	return status.Version, nil
 }
