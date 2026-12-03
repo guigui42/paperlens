@@ -124,13 +124,10 @@ func restoreRuntimeEnv(t *testing.T) {
 func TestSharedRuntimeLifecycle(t *testing.T) {
 	runtimeTest(t)
 	t.Setenv("PAPERLENS_RUNTIME_DIR", runtimeParent)
-	tmp := os.Getenv("TMPDIR")
 	version, err := Smoke(context.Background(), os.Getenv("COPILOT_CLI_PATH"))
 	if err != nil || version == "" {
 		t.Fatal("runtime-check failed", err)
 	}
-	// runtime-check is a one-shot process; its TMPDIR is gone afterwards.
-	os.Setenv("TMPDIR", tmp)
 	if entries, _ := os.ReadDir(runtimeParent); len(entries) != 1 || entries[0].Name() != homeName {
 		t.Fatal("runtime-check left state behind", entries)
 	}

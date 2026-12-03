@@ -184,6 +184,8 @@ func TestProcessEnvKeepsRuntimeInsideItsRoot(t *testing.T) {
 		t.Setenv(k, v)
 	}
 	restoreRuntimeEnv(t)
+	t.Setenv("TMPDIR", "")
+	os.Unsetenv("TMPDIR")
 	a := &Agent{Root: root}
 	if err := a.processEnv(); err != nil {
 		t.Fatal(err)
@@ -194,8 +196,12 @@ func TestProcessEnvKeepsRuntimeInsideItsRoot(t *testing.T) {
 		}
 	}
 	home := filepath.Join(root, homeName)
-	if os.Getenv("HOME") != home || os.Getenv("COPILOT_HOME") != home || os.Getenv("TMPDIR") != filepath.Join(home, "tmp") || os.Getenv("COPILOT_TELEMETRY_DISABLED") != "true" {
+	if os.Getenv("HOME") != home || os.Getenv("COPILOT_HOME") != home || os.Getenv("COPILOT_TELEMETRY_DISABLED") != "true" {
 		t.Fatal("runtime environment not confined to the runtime root")
+	}
+	// Large upload parts must keep using the noexec temporary mount.
+	if os.TempDir() != "/tmp" {
+		t.Fatal("Paperlens's temporary directory moved into the runtime root")
 	}
 }
 

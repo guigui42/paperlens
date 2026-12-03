@@ -47,6 +47,10 @@ func (a *Agent) cacheHome() string {
 
 // processEnv prepares the process environment the runtime inherits. It runs
 // after configuration is loaded, so removing credentials loses nothing.
+// HOME is process-wide because the native runtime reads it live, not from the
+// SDK's snapshot; Paperlens itself never uses it. TMPDIR is left alone, so the
+// runtime's few temporary files and Paperlens's large upload parts both stay
+// on the noexec /tmp.
 func (a *Agent) processEnv() error {
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
@@ -61,13 +65,12 @@ func (a *Agent) processEnv() error {
 			return err
 		}
 	}
-	tmp := filepath.Join(a.home(), "tmp")
-	if err := os.MkdirAll(tmp, 0700); err != nil {
+	if err := os.MkdirAll(a.home(), 0700); err != nil {
 		return err
 	}
+	// The bundle is extracted under COPILOT_HOME when Start runs.
 	for k, v := range map[string]string{
-		"HOME": a.home(), "TMPDIR": tmp, "COPILOT_HOME": a.cacheHome(),
-		"COPILOT_GITHUB_TELEMETRY_DISABLED": "true", "COPILOT_TELEMETRY_DISABLED": "true",
+		"HOME": a.home(), "COPILOT_HOME": a.cacheHome(), "COPILOT_GITHUB_TELEMETRY_DISABLED": "true", "COPILOT_TELEMETRY_DISABLED": "true",
 		"COPILOT_RUNTIME_PROCESS_FILE_LOGGING": "0",
 	} {
 		if err := os.Setenv(k, v); err != nil {
