@@ -139,7 +139,7 @@ verify that the identity has access to Copilot and the chosen model, and that
 your intended usage complies with the applicable subscription and organization
 policies. **Successful token authentication is not proof that sharing a
 subscription through an app is permitted.** See the
-[SDK authentication guide](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/docs/auth/authenticate.md).
+[SDK authentication guide](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.12/docs/auth/authenticate.md).
 
 ```sh
 export PAPERLENS_AI=true
@@ -162,17 +162,17 @@ Copilot home, repository instructions or installed MCP servers.
 
 | Component | Pin |
 |---|---|
-| Go SDK | `github.com/microsoft/copilot-sdk/go/v2 v2.0.6` |
-| Copilot runtime | `1.0.119`, embedded by the SDK bundler, SHA-256 verified |
+| Go SDK | `github.com/microsoft/copilot-sdk/go/v2 v2.0.12` |
+| Copilot runtime | `1.0.125`, embedded by the SDK bundler, SHA-256 verified |
 | Default model | `gpt-6-luna` at `low` reasoning effort, configurable and checked against the identity's model list |
 | HTMX | 4.0.1 |
 | Alpine CSP | 3.17.5 |
 
 The runtime version is the
-[SDK's own `copilotCliVersion`](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/nodejs/package.json).
+[SDK's own `copilotCliVersion`](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.12/nodejs/package.json).
 The Docker build runs the
-[SDK bundler](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/go/README.md#distributing-your-application-with-an-embedded-github-copilot-cli),
-which downloads the matching [runtime release](https://github.com/github/copilot-cli/releases/tag/v1.0.119)
+[SDK bundler](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.12/go/README.md#distributing-your-application-with-an-embedded-github-copilot-cli),
+which downloads the matching [runtime release](https://github.com/github/copilot-cli/releases/tag/v1.0.125)
 and verifies it against the release's `SHA256SUMS.txt`. The generated file is
 then compared with the committed pin in `internal/copilotbundle/pins/`, which
 fixes the hashes the binary checks again when it extracts the runtime. The
@@ -197,7 +197,7 @@ runtime version. It does not validate authentication or model quality.
 
 By default Paperlens loads its own runtime in-process. To save memory when
 other apps on the same host already run Copilot, it can instead attach to a
-shared [`copilot-runtime --server`](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/docs/setup/backend-services.md)
+shared [`copilot-runtime --server`](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.12/docs/setup/backend-services.md)
 over TCP. Remote mode is opt-in: with neither setting below, nothing changes.
 
 | Variable | Meaning |
@@ -211,7 +211,7 @@ Set both or neither; one alone is a startup error. In remote mode:
   required and is never sent, so you can keep it configured for an in-process
   rollback. `COPILOT_CLI_PATH`, the bundled runtime and `PAPERLENS_RUNTIME_DIR`
   are unused: nothing is extracted and the `/runtime` tmpfs stays empty.
-- The server must run the pinned runtime version (`1.0.119`); the protocol is
+- The server must run the pinned runtime version (`1.0.125`); the protocol is
   negotiated on connect and mismatches fail. Upgrade the server and Paperlens
   together.
 - Each search is a session on the server named `paperlens-<random>`, with the
@@ -261,7 +261,7 @@ of model output. In AI mode the original query fills at most three quarters of
 the candidate pool, so later expansions can still add new documents.
 
 Paperlens hosts **one** Copilot runtime in its own process
-([in-process transport](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/go/README.md#in-process-transport)), loaded at
+([in-process transport](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.12/go/README.md#in-process-transport)), loaded at
 startup. Each AI search is a session on that runtime with its own working and
 config directory, `PAPERLENS_RUNTIME_DIR/search-*`, which holds the session's
 transcript and is removed after the search. The runtime library (about 210 MB)

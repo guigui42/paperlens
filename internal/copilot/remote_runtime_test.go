@@ -22,6 +22,7 @@ import (
 
 	"github.com/guigui42/paperlens/internal/search"
 	sdk "github.com/microsoft/copilot-sdk/go/v2"
+	"github.com/microsoft/copilot-sdk/go/v2/rpc"
 )
 
 // runtimeServer is an official `copilot-runtime --server` on loopback with a
@@ -264,11 +265,22 @@ func TestRemoteHelperClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	persistOrphan(ctx, t, session, config.SessionID)
 	if _, err = session.Send(ctx, sdk.MessageOptions{Prompt: "synthetic prompt"}); err != nil {
 		t.Fatal(err)
 	}
 	fmt.Println("SESSION", config.SessionID)
 	select {}
+}
+
+// persistOrphan names a synthetic orphan so the server persists and lists it.
+// Runtime 1.0.125 rejects a credential-free send before recording the prompt
+// and ignores the create-time name, so neither persists the session by itself.
+func persistOrphan(ctx context.Context, t *testing.T, session *sdk.Session, name string) {
+	t.Helper()
+	if _, err := session.RPC.Name.Set(ctx, &rpc.NameSetRequest{Name: name}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRemoteRuntimeOrphanFromKilledClient(t *testing.T) {
@@ -432,6 +444,7 @@ func TestRemoteRuntimeServerRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	persistOrphan(ctx, t, session, config.SessionID)
 	session.SendAndWait(ctx, sdk.MessageOptions{Prompt: "synthetic prompt"})
 	if !s.listed(t, config.SessionID) {
 		t.Fatal("orphan not persisted")

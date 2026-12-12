@@ -37,8 +37,8 @@ public record. Hosted relevance evaluations use only the synthetic archive.
   was supplied to these lifecycle checks. Hangs in disconnect and liveness
   pings are bounded on the wall clock and end the process.
 
-The SDK 2.0.6 bundle pin comes from
-[its `copilotCliVersion`](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.6/nodejs/package.json).
+The SDK 2.0.12 bundle pin comes from
+[its `copilotCliVersion`](https://github.com/microsoft/copilot-sdk/blob/go/v2.0.12/nodejs/package.json).
 Session creation still requests manual permission mode and refuses inference
 unless the runtime confirms that mode. Earlier releases used SDK 1.0.31 with a
 separately installed CLI 1.0.109 in one process per search; the sections below
@@ -324,7 +324,7 @@ cleanup, shutdown admission rejection, and full-page non-HTMX upload navigation.
 
 ## Reproducible runtime check
 
-The SDK 2.0.6 bundler pins runtime 1.0.119 and verifies the downloaded release
+The SDK 2.0.12 bundler pins runtime 1.0.125 and verifies the downloaded release
 against its `SHA256SUMS.txt`; the Docker build then compares the generated
 bundle file with the committed pin. The shared-runtime tests need the bundled
 runtime, so run them in the build stage:
