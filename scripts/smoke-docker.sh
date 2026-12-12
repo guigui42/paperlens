@@ -35,7 +35,7 @@ fi
 test "$(docker exec "$name" id -u)" = 10001
 check="$(docker exec "$name" paperlens runtime-check)"
 printf '%s\n' "$check"
-grep -Fq 'Copilot runtime 1.0.119:' <<< "$check"
+grep -Fq 'Copilot runtime 1.0.125:' <<< "$check"
 docker exec "$name" paperlens health
 port="$(docker port "$name" 8080/tcp | cut -d: -f2)"
 curl --fail --silent --show-error -H 'Host: localhost:8080' "http://127.0.0.1:$port/readyz"
