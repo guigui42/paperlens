@@ -21,8 +21,8 @@ LABEL org.opencontainers.image.title="Paperlens" \
     org.opencontainers.image.source="https://github.com/guigui42/paperlens" \
     org.opencontainers.image.version="${VERSION}" \
     org.opencontainers.image.revision="${REVISION}" \
-    io.paperlens.copilot-sdk.version="2.0.12" \
-    io.paperlens.copilot-runtime.version="1.0.125"
+    io.paperlens.copilot-sdk.version="2.0.16" \
+    io.paperlens.copilot-runtime.version="1.0.129"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 paperlens && useradd --uid 10001 --gid 10001 --no-create-home paperlens \

@@ -2,7 +2,7 @@
 
 Paperlens is distributed as `ghcr.io/guigui42/paperlens` for **Linux amd64 and
 arm64**. The image is Go's application binary with the checksum-pinned
-**Copilot runtime 1.0.125** embedded by Go SDK **2.0.12** and loaded in-process.
+**Copilot runtime 1.0.129** embedded by Go SDK **2.0.16** and loaded in-process.
 No Node installation, Copilot CLI installation, frontend build or source
 checkout is required on the Docker host.
 
@@ -107,7 +107,7 @@ secrets:
   readable by UID 10001, outside Git, like the other secrets.
 - Keep `copilot_token` configured. It is not sent in remote mode, but keeps the
   in-process rollback working without a credential change.
-- The server must run runtime **1.0.125**, the version this image pins. Upgrade
+- The server must run runtime **1.0.129**, the version this image pins. Upgrade
   the server and Paperlens in the same window (server first); a mismatch fails
   on connect and Paperlens keeps AI off until it can reconcile.
 - The `/runtime` tmpfs stays empty in remote mode (no extraction); keeping the
@@ -120,7 +120,7 @@ secrets:
 
 ```sh
 docker compose exec paperlens paperlens health          # ok + ai: enabled (remote runtime)
-docker compose exec paperlens paperlens runtime-check   # Copilot runtime 1.0.125 at copilot-runtime:4321: ...
+docker compose exec paperlens paperlens runtime-check   # Copilot runtime 1.0.129 at copilot-runtime:4321: ...
 ```
 
 Rollback: drop the override (or unset both variables) and redeploy. Paperlens

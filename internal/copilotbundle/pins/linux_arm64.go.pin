@@ -15,32 +15,32 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-//go:embed zcopilot_1.0.125_linux_arm64.zst
+//go:embed zcopilot_1.0.129_linux_arm64.zst
 var localEmbeddedCopilotCLI []byte
 
-//go:embed zcopilot_1.0.125_linux_arm64.license
+//go:embed zcopilot_1.0.129_linux_arm64.license
 var localEmbeddedCopilotCLILicense []byte
 
-//go:embed zcopilotruntime_1.0.125_linux-arm64.so.zst
+//go:embed zcopilotruntime_1.0.129_linux-arm64.so.zst
 var localEmbeddedCopilotRuntimeLib []byte
 
-//go:embed zcopilotruntimewrapper_1.0.125_linux-arm64_copilot-runtime.zst
+//go:embed zcopilotruntimewrapper_1.0.129_linux-arm64_copilot-runtime.zst
 var localEmbeddedCopilotRuntimeExecutable []byte
 
-//go:embed zcopilotruntimeassets_1.0.125_linux-arm64.tgz
+//go:embed zcopilotruntimeassets_1.0.129_linux-arm64.tgz
 var localEmbeddedCopilotRuntimeAssets []byte
 
 
-//go:embed zcopilot_1.0.125_linuxmusl_arm64.zst
+//go:embed zcopilot_1.0.129_linuxmusl_arm64.zst
 var localEmbeddedCopilotCLILinuxMusl []byte
 
-//go:embed zcopilotruntime_1.0.125_linuxmusl-arm64.so.zst
+//go:embed zcopilotruntime_1.0.129_linuxmusl-arm64.so.zst
 var localEmbeddedCopilotRuntimeLibLinuxMusl []byte
 
-//go:embed zcopilotruntimewrapper_1.0.125_linuxmusl-arm64_copilot-runtime.zst
+//go:embed zcopilotruntimewrapper_1.0.129_linuxmusl-arm64_copilot-runtime.zst
 var localEmbeddedCopilotRuntimeExecutableLinuxMusl []byte
 
-//go:embed zcopilotruntimeassets_1.0.125_linuxmusl-arm64.tgz
+//go:embed zcopilotruntimeassets_1.0.129_linuxmusl-arm64.tgz
 var localEmbeddedCopilotRuntimeAssetsLinuxMusl []byte
 
 
@@ -48,26 +48,26 @@ func init() {
 	embeddedcli.Setup(embeddedcli.Config{
 		Cli: cliReader(),
 		License: localEmbeddedCopilotCLILicense,
-		Version: "1.0.125",
-		CliHash: mustDecodeBase64("gUe6MhlRx0JtUONjeFj0lzA7lGt2TF+J5CcB6PA3Pp4="),
+		Version: "1.0.129",
+		CliHash: mustDecodeBase64("z2sCqEZz7VCWcPo9p8NZh5KatiB217TjWNdpLygHcMM="),
 		RuntimeLib:            runtimeLibReader(),
-		RuntimeLibHash:        mustDecodeBase64("Iw/ovpE6i9VyYHgDx5/Fv83jpX1d/tB5Lr2CE0gIe1U="),
+		RuntimeLibHash:        mustDecodeBase64("wmuzptTUmvv8fAvKV8/JhQiXz3uCySPUz5Yu/Md2FSo="),
 		RuntimeNode:           runtimeLibReader(),
-		RuntimeNodeHash:       mustDecodeBase64("Iw/ovpE6i9VyYHgDx5/Fv83jpX1d/tB5Lr2CE0gIe1U="),
+		RuntimeNodeHash:       mustDecodeBase64("wmuzptTUmvv8fAvKV8/JhQiXz3uCySPUz5Yu/Md2FSo="),
 		RuntimeExecutable:     runtimeExecutableReader(),
-		RuntimeExecutableHash: mustDecodeBase64("gUe6MhlRx0JtUONjeFj0lzA7lGt2TF+J5CcB6PA3Pp4="),
+		RuntimeExecutableHash: mustDecodeBase64("z2sCqEZz7VCWcPo9p8NZh5KatiB217TjWNdpLygHcMM="),
 		RuntimeAssets:         bytes.NewReader(localEmbeddedCopilotRuntimeAssets),
-		RuntimeAssetsHash:     mustDecodeBase64("BCOWRrC5/KkV3nhvWkkQFKzQlpPjEo+khv89Mew/idU="),
+		RuntimeAssetsHash:     mustDecodeBase64("Fxjf1JR65T8CRPWbHROAyqVmcqJerHB4hBZieTOTnLw="),
 		LinuxMuslCli:                   linuxMuslCLIReader(),
-		LinuxMuslCliHash:               mustDecodeBase64("ptFk2okgBufjXowaHA+OlzIenwIDhmIvIP2jDwSyhm4="),
+		LinuxMuslCliHash:               mustDecodeBase64("mjj+qP8+6DIpRsnjRo2QAEu+KTqHzuvqhrFktFX3vPk="),
 		LinuxMuslRuntimeLib:            linuxMuslRuntimeLibReader(),
-		LinuxMuslRuntimeLibHash:        mustDecodeBase64("RHIMIiC+WBl4eHRKsFrvsGfUtf1LW7vULGuvJyNPYWI="),
+		LinuxMuslRuntimeLibHash:        mustDecodeBase64("6uP1oCK5i9AFgQD2Q6OGivSuueF6eU3PAFaoWqAjGsE="),
 		LinuxMuslRuntimeNode:           linuxMuslRuntimeLibReader(),
-		LinuxMuslRuntimeNodeHash:       mustDecodeBase64("RHIMIiC+WBl4eHRKsFrvsGfUtf1LW7vULGuvJyNPYWI="),
+		LinuxMuslRuntimeNodeHash:       mustDecodeBase64("6uP1oCK5i9AFgQD2Q6OGivSuueF6eU3PAFaoWqAjGsE="),
 		LinuxMuslRuntimeExecutable:     linuxMuslRuntimeExecutableReader(),
-		LinuxMuslRuntimeExecutableHash: mustDecodeBase64("ptFk2okgBufjXowaHA+OlzIenwIDhmIvIP2jDwSyhm4="),
+		LinuxMuslRuntimeExecutableHash: mustDecodeBase64("mjj+qP8+6DIpRsnjRo2QAEu+KTqHzuvqhrFktFX3vPk="),
 		LinuxMuslRuntimeAssets:         bytes.NewReader(localEmbeddedCopilotRuntimeAssetsLinuxMusl),
-		LinuxMuslRuntimeAssetsHash:     mustDecodeBase64("CcB7EKAJte1wxk7nEW4B6JngXFQw09byNjIaarwyyR8="),
+		LinuxMuslRuntimeAssetsHash:     mustDecodeBase64("OA5JTYjgDElPwO0bHNWH3LjMPKa1HzJCBBMMSI5IJHs="),
 	})
 }
 
